@@ -1,6 +1,11 @@
 use crate::{InputLine, draw, strings, theme};
-use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Progress, text};
-use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use crossterm::event::{MouseButton, MouseEventKind};
+use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, Progress, text};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::Style,
+};
 use std::path::Path;
 
 /// Width of the box for dialogs that hold an input line or progress bars.
@@ -53,6 +58,29 @@ pub enum DialogResult {
 enum Row<'a> {
     Text { text: String, center: bool },
     Input(&'a InputLine, bool),
+}
+
+/// Where everything goes, shared by drawing and the mouse.
+struct Layout<'a> {
+    /// The box with its margin.
+    outer: Rect,
+    /// The double-line box.
+    rect: Rect,
+    /// The body, one row each, starting just under the top border.
+    body: Vec<Row<'a>>,
+    /// Left edge and width of the padded text column.
+    x: u16,
+    width: usize,
+    divider: Option<u16>,
+    buttons: Vec<(usize, Rect)>,
+}
+
+impl Layout<'_> {
+    fn input_field(&self) -> Option<Rect> {
+        let row = self.body.iter().position(|r| matches!(r, Row::Input(..)))?;
+        let y = self.rect.y + 1 + row as u16;
+        Some(Rect::new(self.x, y, self.width as u16, 1))
+    }
 }
 
 struct Palette {
@@ -335,9 +363,7 @@ impl Dialog {
         rows
     }
 
-    /// Draw over `area` and return the text cursor position, if any.
-    pub fn draw(&self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
-        let area = area.intersection(buf.area);
+    fn layout(&self, area: Rect) -> Option<Layout<'_>> {
         let mx = if area.width >= 24 { MARGIN.0 } else { 0 };
         let my = if area.height >= 9 { MARGIN.1 } else { 0 };
         let width = self.wanted_width().min(usize::from(area.width - 2 * mx)) as u16;
@@ -348,12 +374,12 @@ impl Dialog {
         // One column of padding inside each border, when there is space for it.
         let pad = u16::from(width >= 6);
         let text_width = usize::from(width - 2 - 2 * pad);
-        let mut buttons = self.button_rows(text_width);
-        buttons.truncate(room);
-        let spare = usize::from(room > buttons.len() + 1);
-        let body = self.body_rows(text_width, room - buttons.len() - spare);
-        let divider = if body.is_empty() { 0 } else { spare };
-        let height = (body.len() + divider + buttons.len() + 2) as u16;
+        let mut rows = self.button_rows(text_width);
+        rows.truncate(room);
+        let spare = usize::from(room > rows.len() + 1);
+        let body = self.body_rows(text_width, room - rows.len() - spare);
+        let divided = !body.is_empty() && spare == 1;
+        let height = (body.len() + usize::from(divided) + rows.len() + 2) as u16;
 
         let (outer_width, outer_height) = (width + 2 * mx, height + 2 * my);
         let outer = Rect::new(
@@ -363,34 +389,80 @@ impl Dialog {
             outer_height,
         )
         .intersection(area);
+        let rect = Rect::new(outer.x + mx, outer.y + my, width, height);
+        let x = rect.x + 1 + pad;
+        let mut y = rect.y + 1 + body.len() as u16;
+        let divider = divided.then_some(y);
+        y += u16::from(divided);
+        let mut buttons = Vec::new();
+        for row in rows {
+            let total: usize = row.iter().map(|&i| button_width(&self.buttons[i]) + 1).sum();
+            let mut bx = x + (text_width.saturating_sub(total - 1) / 2) as u16;
+            for i in row {
+                let left = text_width.saturating_sub(usize::from(bx - x));
+                let w = button_width(&self.buttons[i]).min(left) as u16;
+                buttons.push((i, Rect::new(bx, y, w, 1)));
+                bx += w + 1;
+            }
+            y += 1;
+        }
+        Some(Layout { outer, rect, body, x, width: text_width, divider, buttons })
+    }
+
+    /// Left click presses a button or places the cursor. `area` is the one given
+    /// to `draw`; clicks elsewhere leave the dialog open.
+    pub fn mouse(&mut self, area: Rect, event: MouseEvent) -> DialogResult {
+        if event.kind != MouseEventKind::Down(MouseButton::Left) {
+            return DialogResult::Open;
+        }
+        let at = Position::new(event.column, event.row);
+        let Some(layout) = self.layout(area) else {
+            return DialogResult::Open;
+        };
+        let button = layout.buttons.iter().find(|(_, r)| r.contains(at));
+        let button = button.map(|&(i, _)| i);
+        let field = layout.input_field().filter(|r| r.contains(at));
+        if let Some(i) = button {
+            self.focus = Focus::Button(i);
+            return self.press(i);
+        }
+        if let (Some(field), Body::Input { line, selected, .. }) = (field, &mut self.body) {
+            line.click(usize::from(at.x - field.x), usize::from(field.width));
+            *selected = false;
+            self.focus = Focus::Input;
+        }
+        DialogResult::Open
+    }
+
+    /// Draw over `area` and return the text cursor position, if any.
+    pub fn draw(&self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let layout = self.layout(area.intersection(buf.area))?;
+        let Layout { outer, rect, x, width, .. } = layout;
         let p = self.palette();
         draw::shadow(buf, outer);
         draw::clear(buf, outer, p.base);
-        let rect = Rect::new(outer.x + mx, outer.y + my, width, height);
         draw::frame(buf, rect, p.base);
-        let inner = usize::from(width - 2);
+        let inner = usize::from(rect.width - 2);
         if inner > 2 && !self.title.is_empty() {
             let title = format!(" {} ", draw::shorten(&self.title, inner - 2));
             draw::centered(buf, rect.x + 1, rect.y, inner, &title, p.base);
         }
 
-        let x = rect.x + 1 + pad;
-        let mut y = rect.y + 1;
         let mut cursor = None;
-        for row in &body {
+        for (y, row) in (rect.y + 1..).zip(&layout.body) {
             match row {
                 Row::Text { text, center: true } => {
-                    draw::centered(buf, x, y, text_width, text, p.base);
+                    draw::centered(buf, x, y, width, text, p.base);
                 }
                 Row::Text { text, .. } => {
-                    draw::put(buf, x, y, text, text_width, p.base);
+                    draw::put(buf, x, y, text, width, p.base);
                 }
                 Row::Input(line, selected) => {
-                    let field = Rect::new(x, y, text_width as u16, 1);
+                    let field = Rect::new(x, y, width as u16, 1);
                     let at = line.draw(field, buf, theme::DIALOG_INPUT);
                     if *selected {
                         // Show what typing will replace.
-                        let used = text::width(line.text()).min(text_width) as u16;
+                        let used = text::width(line.text()).min(width) as u16;
                         let marked = Rect { width: used, ..field };
                         buf.set_style(marked.intersection(buf.area), theme::MENU_CURRENT);
                     }
@@ -399,27 +471,18 @@ impl Dialog {
                     }
                 }
             }
-            y += 1;
         }
-        if divider == 1 {
+        if let Some(y) = layout.divider {
             draw::divider(buf, rect, y, p.base);
-            y += 1;
         }
-        for row in buttons {
-            let total: usize = row.iter().map(|&i| button_width(&self.buttons[i]) + 1).sum();
-            let mut bx = x + (text_width.saturating_sub(total - 1) / 2) as u16;
-            for i in row {
-                let (style, hot) = if self.focus == Focus::Button(i) {
-                    (p.current, p.current_hotkey)
-                } else {
-                    (p.base, p.hotkey)
-                };
-                let label = button_text(&self.buttons[i], i == 0);
-                let left = text_width.saturating_sub(usize::from(bx - x));
-                let used = draw::label(buf, bx, y, &label, left, style, hot);
-                bx += used as u16 + 1;
-            }
-            y += 1;
+        for (i, r) in layout.buttons {
+            let (style, hot) = if self.focus == Focus::Button(i) {
+                (p.current, p.current_hotkey)
+            } else {
+                (p.base, p.hotkey)
+            };
+            let label = button_text(&self.buttons[i], i == 0);
+            draw::label(buf, r.x, r.y, &label, usize::from(r.width), style, hot);
         }
         cursor
     }

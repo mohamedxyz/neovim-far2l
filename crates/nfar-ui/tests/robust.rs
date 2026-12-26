@@ -9,6 +9,7 @@ use nfar_core::{
 use nfar_ui::{
     Dialog, InputLine, ListMenu, ScreenView, TopMenu, draw_grid, draw_screen, keybar, panel, screen,
 };
+use ratatui::crossterm::event::{MouseButton, MouseEventKind::Down};
 use ratatui::{buffer::Buffer, layout::Rect};
 
 const VIEWS: [ViewMode; 3] = [ViewMode::Brief, ViewMode::Medium, ViewMode::Full];
@@ -87,6 +88,13 @@ fn every_small_size() {
             }
             keybar::draw(area, &mut buf, KeyModifiers::SHIFT);
             keybar::draw_editor(area, &mut buf, true);
+            let click = mouse(Down(MouseButton::Left), w / 2, h / 2);
+            keybar::hit(area, w / 2, 0);
+            for d in &dialogs {
+                d.clone().mouse(area, click);
+            }
+            TopMenu::new(Side::Right).mouse(area, click);
+            ListMenu::new("User menu", &items).mouse(area, click);
             for d in &dialogs {
                 let cursor = d.draw(area, &mut buf);
                 assert!(cursor.is_none_or(|(x, y)| x < w && y < h), "{w}x{h}");
@@ -209,7 +217,8 @@ fn hidden_panels_show_the_shell() {
     let cursor = draw_screen(area, &mut buf, &view);
     let rows = text_of(&buf);
     assert!(rows[0].starts_with("$ ") && rows[0].contains('╔'));
-    assert!(rows[8].starts_with("/home/m...cts/nfar$ ls"), "{}", rows[8]);
+    assert!(rows[8].starts_with("…/me/projects/nfar$ ls"), "{}", rows[8]);
+    assert!(rows[8].ends_with('↑'), "{}", rows[8]);
     assert_eq!(cursor, Some((22, 8)));
     assert_eq!(screen::panel_areas(Rect::new(0, 0, 81, 24))[0].width, 41);
 }
@@ -225,7 +234,7 @@ fn keybars() {
     let held = |m| row(80, &move |a, b: &mut Buffer| keybar::draw(a, b, m));
     assert_eq!(
         held(KeyModifiers::NONE),
-        "1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9Menu   10Quit  "
+        "1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9ConfMn 10Quit  "
     );
     assert_eq!(
         held(KeyModifiers::SHIFT),
@@ -252,4 +261,51 @@ fn times() {
     nfar_ui::set_utc_offset(0);
     assert_eq!(nfar_ui::format_time(when()), "26/12/26 18:24");
     assert_eq!(nfar_ui::clock().len(), 5);
+}
+
+#[test]
+fn keybar_hits_follow_the_labels() {
+    for width in [1, 8, 80, 81, 101, 160] {
+        let area = Rect::new(2, 3, width, 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width + 4, 5));
+        keybar::draw(area, &mut buf, KeyModifiers::NONE);
+        // Each key's number is drawn where its slot begins.
+        let mut last = 0;
+        for x in area.x..area.right() {
+            let key = keybar::hit(area, x, 3).unwrap();
+            if key != last {
+                assert_eq!(key, last + 1);
+                if width >= 8 {
+                    let first = &key.to_string()[..1];
+                    assert_eq!(buf[(x, 3)].symbol(), first, "{width}");
+                }
+                last = key;
+            }
+        }
+        assert_eq!(u16::from(last), (width / 8).clamp(1, 12));
+        assert_eq!(keybar::hit(area, area.x, 4), None);
+        assert_eq!(keybar::hit(area, area.right(), 3), None);
+    }
+}
+
+#[test]
+fn status_row_and_totals() {
+    let mut p = panel(ViewMode::Medium);
+    p.cursor = 9;
+    p.entries[9].link_target = Some("docs".into());
+    p.entries[9].owner = "nobody".into();
+    p.entries[9].group = "nogroup".into();
+    p.selected = ["docs".into(), "build.sh".into()].into();
+    let rows = |w: u16| {
+        let area = Rect::new(0, 0, w, 12);
+        let mut buf = Buffer::empty(area);
+        panel::draw(area, &mut buf, &p, true);
+        text_of(&buf)
+    };
+    let narrow = rows(40);
+    assert!(narrow[10].starts_with("║cs nobody nogrou Symlin 26/12/26 18:24║"), "{}", narrow[10]);
+    assert!(narrow[9].contains(" 4 216 bytes in 2 files "), "{}", narrow[9]);
+    assert!(narrow[11].contains(" bytes in 49 files "), "{}", narrow[11]);
+    assert!(rows(30)[10].starts_with("║s nobody nogrou Symlin 26/12║"));
+    assert!(rows(60)[10].starts_with("║latest ->docs "));
 }

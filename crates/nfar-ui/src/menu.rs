@@ -1,9 +1,10 @@
 use crate::{draw, strings as s, theme};
+use crossterm::event::{MouseButton, MouseEventKind};
 use nfar_core::{
-    Command, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, PanelState, Side, SortMode, ViewMode,
-    text,
+    Command, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, PanelState, Side, SortMode,
+    ViewMode, text,
 };
-use ratatui::{buffer::Buffer, layout::Rect};
+use ratatui::{buffer::Buffer, layout::Position, layout::Rect};
 
 /// Label, shortcut and command. `None` is a divider.
 type Item = Option<(&'static str, &'static str, Command)>;
@@ -77,6 +78,24 @@ pub struct TopMenu {
     active: Side,
     /// View, sort and hidden-files setting of each panel, for the check marks.
     panels: Option<[(ViewMode, SortMode, bool); 2]>,
+}
+
+/// The title bar's clickable span for each menu, left to right.
+fn titles(area: Rect) -> impl Iterator<Item = Rect> {
+    TITLES.iter().scan(area.x.saturating_add(2), move |x, title| {
+        let width = text::width(&draw::mnemonic(title).0) as u16 + 4;
+        let rect = Rect::new(*x, area.y, width, 1);
+        *x = x.saturating_add(width);
+        Some(rect)
+    })
+}
+
+/// Widest label and widest shortcut.
+fn column_widths(items: &[Item]) -> (usize, usize) {
+    items.iter().flatten().fold((0, 0), |(l, k), (label, key, _)| {
+        let label = text::width(&draw::mnemonic(label).0);
+        (l.max(label), k.max(text::width(key)))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,53 +206,89 @@ impl TopMenu {
         MenuResult::Open
     }
 
+    /// `area` is the one given to `draw`.
+    pub fn mouse(&mut self, area: Rect, event: MouseEvent) -> MenuResult {
+        match event.kind {
+            MouseEventKind::ScrollUp if self.dropped => self.step(false),
+            MouseEventKind::ScrollDown if self.dropped => self.step(true),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(event.column, event.row);
+                if let Some(i) = titles(area).position(|r| r.contains(at)) {
+                    self.open(i);
+                    self.dropped = true;
+                    return MenuResult::Open;
+                }
+                let Some((rect, first)) = self.drop_layout(area).filter(|(r, _)| r.contains(at))
+                else {
+                    return MenuResult::Closed;
+                };
+                // Borders and dividers do nothing.
+                let inside = at.x > rect.x && at.x < rect.right() - 1;
+                if inside && at.y > rect.y && at.y < rect.bottom() - 1 {
+                    let i = first + usize::from(at.y - rect.y - 1);
+                    if let Some(Some((_, _, command))) = items(self.menu).get(i) {
+                        self.item = i;
+                        return MenuResult::Chosen(*command, self.side());
+                    }
+                }
+            }
+            _ => {}
+        }
+        MenuResult::Open
+    }
+
+    /// The open drop-down's box and the index of its first visible item.
+    fn drop_layout(&self, area: Rect) -> Option<(Rect, usize)> {
+        if !self.dropped || area.is_empty() {
+            return None;
+        }
+        let items = items(self.menu);
+        let (labels, shortcuts) = column_widths(&items);
+        let width = ((labels + shortcuts + 6) as u16).min(area.width);
+        let height = (items.len() as u16 + 2).min(area.height - 1);
+        if width < 2 || height < 2 {
+            return None;
+        }
+        let title = titles(area).nth(self.menu)?;
+        let x = title.x.min(area.right() - width);
+        let visible = usize::from(height - 2);
+        let first = (self.item + 1).saturating_sub(visible.max(1));
+        Some((Rect::new(x, area.y + 1, width, height), first))
+    }
+
     pub fn draw(&self, area: Rect, buf: &mut Buffer) {
         if area.is_empty() {
             return;
         }
         draw::clear(buf, Rect { height: 1, ..area }, theme::MENU_BAR);
-        let mut x = area.x.saturating_add(2);
-        let mut drop_x = x;
-        for (i, title) in TITLES.iter().enumerate() {
-            let width = text::width(&draw::mnemonic(title).0) + 4;
+        for (i, (title, rect)) in TITLES.iter().zip(titles(area)).enumerate() {
             let (style, hot) = if i == self.menu {
-                drop_x = x;
                 (theme::MENU_CURRENT, theme::MENU_CURRENT_HOTKEY)
             } else {
                 (theme::MENU_BAR, theme::MENU_HOTKEY)
             };
-            if x < area.right() {
-                let room = width.min(usize::from(area.right() - x));
-                draw::run(buf, x, area.y, " ", room, style);
-                draw::label(buf, x + 2, area.y, title, width - 2, style, hot);
+            if rect.x < area.right() {
+                let room = usize::from(rect.width.min(area.right() - rect.x));
+                let width = usize::from(rect.width - 2);
+                draw::run(buf, rect.x, area.y, " ", room, style);
+                draw::label(buf, rect.x + 2, area.y, title, width, style, hot);
             }
-            x = x.saturating_add(width as u16);
         }
-        if self.dropped {
-            self.draw_drop(area, buf, drop_x);
-        }
+        self.draw_drop(area, buf);
     }
 
-    fn draw_drop(&self, area: Rect, buf: &mut Buffer, x: u16) {
-        let items = items(self.menu);
-        let widest = |f: fn(&(&str, &str, Command)) -> usize| {
-            items.iter().flatten().map(f).max().unwrap_or(0)
-        };
-        let labels = widest(|(l, ..)| text::width(&draw::mnemonic(l).0));
-        let shortcuts = widest(|(_, k, _)| text::width(k));
-        let width = ((labels + shortcuts + 6) as u16).min(area.width);
-        let height = (items.len() as u16 + 2).min(area.height - 1);
-        if width < 2 || height < 2 {
+    fn draw_drop(&self, area: Rect, buf: &mut Buffer) {
+        let Some((rect, first)) = self.drop_layout(area) else {
             return;
-        }
-        let x = x.min(area.right() - width);
-        let rect = Rect::new(x, area.y + 1, width, height);
+        };
+        let items = items(self.menu);
+        let (labels, _) = column_widths(&items);
         draw::shadow(buf, rect);
         draw::clear(buf, rect, theme::MENU);
         draw::frame(buf, rect, theme::MENU);
-        let inner = usize::from(width - 2);
-        let visible = usize::from(height - 2);
-        let first = (self.item + 1).saturating_sub(visible.max(1));
+        let inner = usize::from(rect.width - 2);
+        let visible = usize::from(rect.height - 2);
+        let x = rect.x;
         let shown = items.iter().enumerate().skip(first).take(visible);
         for (row, (i, item)) in shown.enumerate() {
             let y = rect.y + 1 + row as u16;
@@ -316,18 +371,54 @@ impl ListMenu {
         ListResult::Open
     }
 
-    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
+    /// The popup's box and the index of its first visible item.
+    fn layout(&self, area: Rect) -> Option<(Rect, usize)> {
         let widest = self.items.iter().map(|i| text::width(entry(i).0)).max();
         let wanted = widest.unwrap_or(0).max(text::width(&self.title) + 2) + 4;
         let width = wanted.min(usize::from(area.width.saturating_sub(6))) as u16;
         let rows = self.items.len().min(usize::from(area.height.saturating_sub(4)));
         if width < 2 || rows == 0 {
-            return;
+            return None;
         }
         let height = rows as u16 + 2;
         let x = area.x + (area.width - width) / 2;
         let y = area.y + (area.height - height) / 2;
-        let rect = Rect::new(x, y, width, height);
+        let first = (self.current + 1).saturating_sub(rows);
+        Some((Rect::new(x, y, width, height), first))
+    }
+
+    /// `area` is the one given to `draw`.
+    pub fn mouse(&mut self, area: Rect, event: MouseEvent) -> ListResult {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.current = self.current.saturating_sub(1),
+            MouseEventKind::ScrollDown => {
+                self.current = (self.current + 1).min(self.items.len().saturating_sub(1));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(event.column, event.row);
+                let Some((rect, first)) = self.layout(area).filter(|(r, _)| r.contains(at)) else {
+                    return ListResult::Closed;
+                };
+                let inside = at.x > rect.x && at.x < rect.right() - 1;
+                if inside && at.y > rect.y && at.y < rect.bottom() - 1 {
+                    let i = first + usize::from(at.y - rect.y - 1);
+                    if i < self.items.len() {
+                        self.current = i;
+                        return ListResult::Chosen(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ListResult::Open
+    }
+
+    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
+        let Some((rect, first)) = self.layout(area) else {
+            return;
+        };
+        let Rect { x, y, width, height } = rect;
+        let rows = usize::from(height - 2);
         draw::shadow(buf, rect);
         draw::clear(buf, rect, theme::MENU);
         draw::frame(buf, rect, theme::MENU);
@@ -336,7 +427,6 @@ impl ListMenu {
             let title = draw::shorten(&self.title, inner.saturating_sub(2));
             draw::centered(buf, x + 1, y, inner, &format!(" {title} "), theme::MENU);
         }
-        let first = (self.current + 1).saturating_sub(rows);
         let shown = self.items.iter().enumerate().skip(first).take(rows);
         for (row, (i, item)) in shown.enumerate() {
             let y = y + 1 + row as u16;

@@ -1,6 +1,7 @@
 use crate::draw;
 use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, text};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use std::cell::Cell;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Single-line editor used by the command line and dialogs.
@@ -9,6 +10,9 @@ pub struct InputLine {
     text: String,
     /// Byte offset into `text`.
     cursor: usize,
+    /// Byte offset of the first grapheme shown, kept between draws so that the
+    /// text only scrolls when the cursor would leave the field.
+    scroll: Cell<usize>,
 }
 
 /// Control characters, newlines included, become spaces.
@@ -20,7 +24,7 @@ impl InputLine {
     pub fn new(text: &str) -> Self {
         let text = printable(text);
         let cursor = text.len();
-        InputLine { text, cursor }
+        InputLine { text, cursor, scroll: Cell::new(0) }
     }
 
     pub fn text(&self) -> &str {
@@ -100,6 +104,26 @@ impl InputLine {
         true
     }
 
+    /// The first byte to show in a field `width` columns wide.
+    fn scrolled(&self, width: usize) -> usize {
+        let kept = self.scroll.get();
+        let mut start = if kept <= self.cursor && self.text.is_char_boundary(kept) {
+            kept
+        } else {
+            self.cursor
+        };
+        let mut before = text::width(&self.text[start..self.cursor]);
+        for g in self.text[start..self.cursor].graphemes(true) {
+            if before < width {
+                break;
+            }
+            before = before.saturating_sub(text::width(g));
+            start += g.len();
+        }
+        self.scroll.set(start);
+        start
+    }
+
     /// Draw on the first row of `area`, scrolled so the cursor stays visible,
     /// and return the cursor's screen position.
     pub(crate) fn draw(&self, area: Rect, buf: &mut Buffer, style: Style) -> Option<(u16, u16)> {
@@ -108,16 +132,24 @@ impl InputLine {
         }
         let width = usize::from(area.width);
         draw::run(buf, area.x, area.y, " ", width, style);
-        let mut before = text::width(&self.text[..self.cursor]);
-        let mut start = 0;
-        for (i, g) in self.text.grapheme_indices(true) {
-            if before < width {
+        let start = self.scrolled(width);
+        draw::put(buf, area.x, area.y, &self.text[start..], width, style);
+        let before = text::width(&self.text[start..self.cursor]);
+        Some((area.x + before.min(width - 1) as u16, area.y))
+    }
+
+    /// Put the cursor at `column` of a field drawn `width` columns wide.
+    pub(crate) fn click(&mut self, column: usize, width: usize) {
+        let start = self.scrolled(width);
+        let mut left = column;
+        self.cursor = start;
+        for g in self.text[start..].graphemes(true) {
+            let w = text::width(g);
+            if w > left {
                 break;
             }
-            before = before.saturating_sub(text::width(g));
-            start = i + g.len();
+            left -= w;
+            self.cursor += g.len();
         }
-        draw::put(buf, area.x, area.y, &self.text[start..], width, style);
-        Some((area.x + before.min(width - 1) as u16, area.y))
     }
 }

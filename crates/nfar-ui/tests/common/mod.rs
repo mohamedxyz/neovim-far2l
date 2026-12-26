@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
-use nfar_core::{FileEntry, FileKind, KeyCode, KeyEvent, KeyModifiers, PanelState, ViewMode, text};
-use ratatui::buffer::Buffer;
+use nfar_core::{
+    FileEntry, FileKind, KeyCode, KeyEvent, KeyModifiers, MouseEvent, PanelState, ViewMode, text,
+};
+use ratatui::{buffer::Buffer, crossterm::event::MouseEventKind};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn key(code: KeyCode) -> KeyEvent {
@@ -10,6 +12,10 @@ pub fn key(code: KeyCode) -> KeyEvent {
 
 pub fn chord(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, modifiers)
+}
+
+pub fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
 }
 
 /// 2026-12-26 18:24 UTC.

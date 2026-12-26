@@ -15,11 +15,13 @@ pub fn totals(bytes: &str, files: usize) -> String {
     format!("{bytes} bytes in {files} {noun}")
 }
 
+pub const HISTORY_MARK: &str = "↑";
 pub const PROMPT_SUFFIX: &str = "$ ";
 
 // Keybar, F1 to F12.
 pub const KEYS_PLAIN: [&str; 12] = [
-    "Help", "UserMn", "View", "Edit", "Copy", "RenMov", "MkFold", "Delete", "Menu", "Quit", "", "",
+    "Help", "UserMn", "View", "Edit", "Copy", "RenMov", "MkFold", "Delete", "ConfMn", "Quit", "",
+    "",
 ];
 pub const KEYS_SHIFT: [&str; 12] = ["", "", "", "New", "", "", "", "Wipe", "", "", "", ""];
 pub const KEYS_CTRL: [&str; 12] =

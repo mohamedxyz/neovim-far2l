@@ -1,25 +1,22 @@
 //! Local time for the corner clock and panel dates.
 
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use time::{OffsetDateTime, UtcOffset};
 
-static OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+/// Set by tests to make output independent of the machine's time zone.
+static FIXED: OnceLock<i32> = OnceLock::new();
 
-/// Read the local UTC offset. Call before starting threads: it cannot be read
-/// reliably afterwards, and times then fall back to UTC.
+/// Load the time zone. Call before starting threads.
 pub fn init_local_offset() {
-    offset();
+    // SAFETY: `tzset` takes nothing and only touches libc's own time zone state.
+    unsafe { libc::tzset() }
 }
 
-/// Pin the offset, for repeatable tests. Has no effect once the offset is known.
+/// Use a fixed offset instead of the local time zone, for repeatable tests.
 #[doc(hidden)]
 pub fn set_utc_offset(seconds: i32) {
-    let _ = OFFSET.set(UtcOffset::from_whole_seconds(seconds).unwrap_or(UtcOffset::UTC));
-}
-
-fn offset() -> UtcOffset {
-    *OFFSET.get_or_init(|| UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
+    let _ = FIXED.set(seconds);
 }
 
 /// Local time now, `hh:mm`.
@@ -32,14 +29,31 @@ pub fn format_time(t: SystemTime) -> String {
     date_time(t).map_or_else(String::new, |(date, time)| format!("{date} {time}"))
 }
 
+/// Calendar fields under the time zone rules in force at that instant.
+fn calendar(secs: i64) -> Option<libc::tm> {
+    let fixed = FIXED.get();
+    let secs = secs.checked_add(fixed.map_or(0, |&o| o.into()))?;
+    let secs = libc::time_t::try_from(secs).ok()?;
+    let mut tm = MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call, and `tm` is only read when
+    // the call reports success by returning non-null.
+    unsafe {
+        let done = match fixed {
+            Some(_) => libc::gmtime_r(&secs, tm.as_mut_ptr()),
+            None => libc::localtime_r(&secs, tm.as_mut_ptr()),
+        };
+        (!done.is_null()).then(|| tm.assume_init())
+    }
+}
+
 pub(crate) fn date_time(t: SystemTime) -> Option<(String, String)> {
     let secs = match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).ok()?,
         Err(e) => -i64::try_from(e.duration().as_secs()).ok()?,
     };
-    let d = OffsetDateTime::from_unix_timestamp(secs).ok()?.checked_to_offset(offset())?;
+    let tm = calendar(secs)?;
     Some((
-        format!("{:02}/{:02}/{:02}", d.day(), u8::from(d.month()), d.year().rem_euclid(100)),
-        format!("{:02}:{:02}", d.hour(), d.minute()),
+        format!("{:02}/{:02}/{:02}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year.rem_euclid(100)),
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
     ))
 }

@@ -5,6 +5,8 @@ use std::path::Path;
 
 /// Top border, column titles, divider, status row and bottom border.
 const CHROME: u16 = 5;
+/// Owner and group columns in the status row.
+const OWNER: usize = 6;
 /// Full view's size, date and time columns.
 const DETAILS: [(usize, &str); 3] =
     [(6, strings::COL_SIZE), (8, strings::COL_DATE), (5, strings::COL_TIME)];
@@ -93,20 +95,22 @@ pub(crate) fn draw_reserving(
 
 fn title(area: Rect, buf: &mut Buffer, dir: &Path, active: bool, reserve: usize) {
     let inner = usize::from(area.width - 2);
-    let max = inner.saturating_sub(4);
-    if max == 0 {
+    if inner < 5 {
         return;
     }
-    let mut name = draw::shorten(&text::display_name(dir.as_os_str()), max);
-    let mut pad = inner.saturating_sub(text::width(&name) + 2) / 2;
-    let room = inner.saturating_sub(reserve);
-    if pad + text::width(&name) + 2 > room {
-        name = draw::shorten(&name, room.saturating_sub(3));
+    let path = text::display_name(dir.as_os_str());
+    let mut name = draw::shorten_start(&path, inner - 4);
+    let mut pad = (inner - text::width(&name) - 2) / 2;
+    // Keep a stretch of border between the title and whatever is reserved.
+    if reserve > 0 && pad + text::width(&name) + 2 >= inner.saturating_sub(reserve) {
+        let room = inner.saturating_sub(reserve);
+        name = draw::shorten_start(&path, room.saturating_sub(4));
         pad = room.saturating_sub(text::width(&name) + 2) / 2;
     }
     let style = if active { theme::PANEL_TITLE_ACTIVE } else { theme::PANEL_TITLE };
     let x = area.x + 1 + pad as u16;
-    draw::put(buf, x, area.y, &format!(" {name} "), room, style);
+    let title = format!(" {name} ");
+    draw::put(buf, x, area.y, &title, inner - pad, style);
 }
 
 fn sort_letter(state: &PanelState) -> String {
@@ -278,52 +282,58 @@ fn detail_cells(buf: &mut Buffer, mut x: u16, y: u16, e: &FileEntry, style: Styl
     }
 }
 
+/// The status row's text: name, owner and group, then size, date and time
+/// unless the columns above already show them.
+fn status_line(e: &FileEntry, width: usize, details: bool) -> String {
+    let mut name = text::display_name(&e.name);
+    if let (FileKind::Symlink, Some(target)) = (e.kind, &e.link_target) {
+        name = format!("{name} ->{}", text::display_name(target.as_os_str()));
+    }
+    let owner = text::fit(&text::display_name(e.owner.as_ref()), OWNER);
+    let group = text::fit(&text::display_name(e.group.as_ref()), OWNER);
+    let mut rest = format!(" {owner} {group}");
+    if !details {
+        let [(size_w, _), (date_w, _), (time_w, _)] = DETAILS;
+        let size = match kind_label(e) {
+            Some(label) => text::fit(label, size_w),
+            None => format!("{:>size_w$}", size_in(e.size, size_w)),
+        };
+        let (date, time) = e.modified.and_then(clock::date_time).unwrap_or_default();
+        rest.push_str(&format!(" {size} {date:date_w$} {time:time_w$}"));
+    }
+    // Like Far, the name gives way first, down to its last column.
+    let room = width.saturating_sub(text::width(&rest)).max(1);
+    let name = text::fit(draw::tail(&name, room), room);
+    format!("{name}{rest}")
+}
+
 fn status(area: Rect, buf: &mut Buffer, state: &PanelState, cols: &[Column], details: bool) {
     let sep = area.bottom() - 3;
-    let y = sep + 1;
+    let inner = usize::from(area.width - 2);
     draw::divider(buf, area, sep, theme::PANEL);
     separators(buf, sep, cols, details, "┴", theme::PANEL);
-    let Some(e) = state.current() else {
-        return;
-    };
-    let inner = usize::from(area.width - 2);
-    let size = match kind_label(e) {
-        Some(label) => label.to_owned(),
-        None => format!("{:>6}", size_in(e.size, 12)),
-    };
-    let (date, time) =
-        e.modified.and_then(clock::date_time).unwrap_or_else(|| (" ".repeat(8), " ".repeat(5)));
-    let right = format!("{size} {date} {time}");
-    let name = text::display_name(&e.name);
-    let x = area.x + 1;
-    match inner.checked_sub(text::width(&right) + 1) {
-        Some(room) if room >= 4 => {
-            draw::put(buf, x, y, &name, room, theme::PANEL);
-            if text::width(&name) > room {
-                draw::put(buf, x + room as u16, y, "}", 1, theme::PANEL_SELECTED);
-            }
-            let rx = area.right() - 1 - text::width(&right) as u16;
-            draw::put(buf, rx, y, &right, inner, theme::PANEL);
-        }
-        _ => {
-            draw::put(buf, x, y, &name, inner, theme::PANEL);
-        }
+    if !state.selected.is_empty() {
+        let line = totals_line(
+            state.entries.iter().filter(|e| !e.is_parent() && state.is_selected(&e.name)),
+        );
+        let style = theme::PANEL_TOTAL_SELECTED;
+        draw::centered(buf, area.x + 1, sep, inner, &line, style);
+    }
+    if let Some(e) = state.current() {
+        let line = status_line(e, inner, details);
+        draw::put(buf, area.x + 1, sep + 1, &line, inner, theme::PANEL);
     }
 }
 
+fn totals_line<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> String {
+    let (bytes, files) =
+        entries.fold((0u64, 0), |(bytes, files), e| (bytes.saturating_add(e.size), files + 1));
+    format!(" {} ", strings::totals(&draw::grouped(bytes), files))
+}
+
+/// The folder's own totals, on the bottom border.
 fn totals(area: Rect, buf: &mut Buffer, state: &PanelState) {
-    let selecting = !state.selected.is_empty();
-    let (bytes, files) = state
-        .entries
-        .iter()
-        .filter(|e| !e.is_parent())
-        .filter(|e| if selecting { state.is_selected(&e.name) } else { !e.is_dir })
-        .fold((0u64, 0), |(bytes, files), e| {
-            let size = if e.is_dir { 0 } else { e.size };
-            (bytes.saturating_add(size), files + 1)
-        });
-    let line = format!(" {} ", strings::totals(&draw::grouped(bytes), files));
-    let style = if selecting { theme::PANEL_TOTAL_SELECTED } else { theme::PANEL };
+    let line = totals_line(state.entries.iter().filter(|e| !e.is_dir));
     let inner = usize::from(area.width - 2);
-    draw::centered(buf, area.x + 1, area.bottom() - 1, inner, &line, style);
+    draw::centered(buf, area.x + 1, area.bottom() - 1, inner, &line, theme::PANEL);
 }

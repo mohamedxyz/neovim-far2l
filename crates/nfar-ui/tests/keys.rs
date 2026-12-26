@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use nfar_core::{Command, KeyCode as K, KeyModifiers as M, Progress, Side, SortMode, ViewMode};
 use nfar_ui::{Dialog, DialogResult as D, InputLine, ListMenu, ListResult, MenuResult, TopMenu};
+use ratatui::crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::{buffer::Buffer, layout::Rect};
 
 fn typed(line: &mut InputLine, s: &str) {
@@ -169,4 +170,102 @@ fn list_menu() {
     let mut empty = ListMenu::new("User menu", &[]);
     assert_eq!(empty.key(key(K::Enter)), ListResult::Open);
     assert_eq!(empty.key(key(K::Down)), ListResult::Open);
+}
+
+const AREA: Rect = Rect::new(0, 0, 80, 24);
+
+fn click(x: u16, y: u16) -> nfar_core::MouseEvent {
+    mouse(MouseEventKind::Down(MouseButton::Left), x, y)
+}
+
+fn wheel(down: bool) -> nfar_core::MouseEvent {
+    let kind = if down { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp };
+    mouse(kind, 0, 0)
+}
+
+/// Screen position of `needle`, in columns.
+fn find(buf: &Buffer, needle: &str) -> (u16, u16) {
+    text_of(buf)
+        .iter()
+        .zip(0..)
+        .find_map(|(row, y)| {
+            row.find(needle).map(|i| (nfar_core::text::width(&row[..i]) as u16, y))
+        })
+        .unwrap_or_else(|| panic!("{needle} is not on screen"))
+}
+
+#[test]
+fn dialog_mouse() {
+    let mut d = Dialog::input("Copy", "Copy to:", "/tmp/x", &["&Copy", "Cancel"]);
+    let mut buf = Buffer::empty(AREA);
+    d.draw(AREA, &mut buf);
+    let (x, y) = find(&buf, "[ Cancel ]");
+    for at in [x, x + 9] {
+        assert_eq!(d.mouse(AREA, click(at, y)), D::Button(1, "/tmp/x".into()));
+    }
+    assert_eq!(d.mouse(AREA, click(x + 10, y)), D::Open);
+    assert_eq!(d.mouse(AREA, click(0, 0)), D::Open);
+    let (x, y) = find(&buf, "{ Copy }");
+    assert_eq!(d.mouse(AREA, click(x, y)), D::Button(0, "/tmp/x".into()));
+    // Clicking the input deselects it and places the cursor.
+    let (x, y) = find(&buf, "/tmp/x");
+    assert_eq!(d.mouse(AREA, click(x + 4, y)), D::Open);
+    d.key(key(K::Char('_')));
+    assert_eq!(d.key(key(K::Enter)), D::Button(0, "/tmp_/x".into()));
+    d.mouse(AREA, click(x + 30, y));
+    d.key(key(K::Char('!')));
+    assert_eq!(d.key(key(K::Enter)), D::Button(0, "/tmp_/x!".into()));
+}
+
+#[test]
+fn clicking_scrolled_input_does_not_jump() {
+    let value: String = ('a'..='z').cycle().take(100).collect();
+    let mut d = Dialog::input("T", "p", &value, &["OK"]);
+    let mut buf = Buffer::empty(AREA);
+    let (end, y) = d.draw(AREA, &mut buf).unwrap();
+    let before = text_of(&buf);
+    d.mouse(AREA, click(end - 10, y));
+    assert_eq!(d.draw(AREA, &mut buf), Some((end - 10, y)));
+    assert_eq!(text_of(&buf), before);
+}
+
+#[test]
+fn menu_mouse() {
+    let mut m = TopMenu::new(Side::Left);
+    let mut buf = Buffer::empty(AREA);
+    let at = |m: &TopMenu, buf: &mut Buffer, needle| {
+        m.draw(AREA, buf);
+        find(buf, needle)
+    };
+    let (x, y) = at(&m, &mut buf, "Full");
+    assert_eq!(
+        m.mouse(AREA, click(x, y)),
+        MenuResult::Chosen(Command::SetView(ViewMode::Full), Some(Side::Left))
+    );
+    let (x, y) = at(&m, &mut buf, "Commands");
+    assert_eq!(m.mouse(AREA, click(x, y)), MenuResult::Open);
+    let (x, y) = at(&m, &mut buf, "Swap panels");
+    assert_eq!(m.mouse(AREA, click(x, y)), MenuResult::Chosen(Command::SwapPanels, None));
+    // The divider above it does nothing.
+    assert_eq!(m.mouse(AREA, click(x, y - 1)), MenuResult::Open);
+    m.mouse(AREA, wheel(true));
+    assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::TogglePanels, None));
+    assert_eq!(m.mouse(AREA, click(70, 20)), MenuResult::Closed);
+    assert_eq!(m.mouse(AREA, click(79, 0)), MenuResult::Closed);
+}
+
+#[test]
+fn list_mouse() {
+    let items: Vec<String> = (0..40).map(|i| format!("item {i:02}")).collect();
+    let mut l = ListMenu::new("User menu", &items);
+    for _ in 0..30 {
+        l.mouse(AREA, wheel(true));
+    }
+    let mut buf = Buffer::empty(AREA);
+    l.draw(AREA, &mut buf);
+    let (x, y) = find(&buf, "item 20");
+    assert_eq!(l.mouse(AREA, click(x, y)), ListResult::Chosen(20));
+    l.mouse(AREA, wheel(false));
+    assert_eq!(l.key(key(K::Enter)), ListResult::Chosen(19));
+    assert_eq!(l.mouse(AREA, click(0, 0)), ListResult::Closed);
 }
