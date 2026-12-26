@@ -58,5 +58,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum nfar-*.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --verify-tag --prerelease \
-            --title "nfar $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          title="nfar $GITHUB_REF_NAME"
+          # The release already exists when the tag was made on the releases page.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --clobber
+            gh release edit "$GITHUB_REF_NAME" --prerelease --title "$title" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --verify-tag --prerelease \
+              --title "$title" --notes-file "$notes"
+          fi
