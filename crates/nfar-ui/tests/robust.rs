@@ -217,7 +217,8 @@ fn hidden_panels_show_the_shell() {
     let cursor = draw_screen(area, &mut buf, &view);
     let rows = text_of(&buf);
     assert!(rows[0].starts_with("$ ") && rows[0].contains('╔'));
-    assert!(rows[8].starts_with("…/me/projects/nfar$ ls"), "{}", rows[8]);
+    let prompt = if cfg!(windows) { "…e/me/projects/nfar>ls" } else { "…/me/projects/nfar$ ls" };
+    assert!(rows[8].starts_with(prompt), "{}", rows[8]);
     assert!(rows[8].ends_with('↑'), "{}", rows[8]);
     assert_eq!(cursor, Some((22, 8)));
     assert_eq!(screen::panel_areas(Rect::new(0, 0, 81, 24))[0].width, 41);

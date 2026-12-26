@@ -59,14 +59,16 @@ pub fn can_symlink() -> bool {
 /// A junction needs no privilege, but Wine cannot make one.
 #[cfg(windows)]
 pub fn junction(target: &Path, link: &Path) -> bool {
-    let made = std::process::Command::new("cmd")
+    // mklink takes `/name` for an option, so only backslashes will do.
+    let native = |p: &Path| p.components().collect::<PathBuf>();
+    let output = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .args([link, target])
+        .args([native(link), native(target)])
         .output()
-        .is_ok_and(|o| o.status.success());
-    let real = made && is_link(link);
+        .unwrap();
+    let real = output.status.success() && is_link(link);
     if !real {
-        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "links must work on CI");
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no junction: {output:?}");
         eprintln!("skipped: no junctions here");
     }
     real
