@@ -64,6 +64,13 @@ enum Overlay {
     UserMenu(ListMenu),
 }
 
+/// What a dialog or menu made of a key or mouse event.
+enum Outcome {
+    Dialog(DialogResult),
+    Menu(MenuResult),
+    List(ListResult),
+}
+
 struct Job {
     handle: JobHandle,
     dialog: Dialog,
@@ -356,29 +363,39 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: KeyEvent) {
+        self.overlay_input(|overlay| match overlay {
+            Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.key(key)),
+            Overlay::Menu(menu) => Outcome::Menu(menu.key(key)),
+            Overlay::UserMenu(menu) => Outcome::List(menu.key(key)),
+        });
+    }
+
+    fn overlay_mouse(&mut self, mouse: MouseEvent) {
+        let area = self.area();
+        self.overlay_input(|overlay| match overlay {
+            Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.mouse(area, mouse)),
+            Overlay::Menu(menu) => Outcome::Menu(menu.mouse(area, mouse)),
+            Overlay::UserMenu(menu) => Outcome::List(menu.mouse(area, mouse)),
+        });
+    }
+
+    /// Feed input to the open dialog or menu and act on what comes out.
+    fn overlay_input(&mut self, feed: impl FnOnce(&mut Overlay) -> Outcome) {
         let Some(mut overlay) = self.overlay.take() else { return };
-        match &mut overlay {
-            Overlay::Dialog(dialog, _) => match dialog.key(key) {
-                DialogResult::Open => self.overlay = Some(overlay),
-                result => {
-                    let Overlay::Dialog(_, ask) = overlay else { unreachable!() };
-                    let answer = match result {
-                        DialogResult::Button(index, text) => Some((index, text)),
-                        _ => None,
-                    };
-                    self.answer(ask, answer);
-                }
-            },
-            Overlay::Menu(menu) => match menu.key(key) {
-                MenuResult::Open => self.overlay = Some(overlay),
-                MenuResult::Chosen(command, side) => self.command(command, side),
-                MenuResult::Closed => {}
-            },
-            Overlay::UserMenu(menu) => match menu.key(key) {
-                ListResult::Open => self.overlay = Some(overlay),
-                ListResult::Chosen(index) => self.run_menu_item(index),
-                ListResult::Closed => {}
-            },
+        match (feed(&mut overlay), overlay) {
+            (
+                Outcome::Dialog(DialogResult::Open)
+                | Outcome::Menu(MenuResult::Open)
+                | Outcome::List(ListResult::Open),
+                overlay,
+            ) => self.overlay = Some(overlay),
+            (Outcome::Dialog(DialogResult::Button(index, text)), Overlay::Dialog(_, ask)) => {
+                self.answer(ask, Some((index, text)));
+            }
+            (Outcome::Dialog(_), Overlay::Dialog(_, ask)) => self.answer(ask, None),
+            (Outcome::Menu(MenuResult::Chosen(command, side)), _) => self.command(command, side),
+            (Outcome::List(ListResult::Chosen(index)), _) => self.run_menu_item(index),
+            _ => {}
         }
     }
 
@@ -402,17 +419,31 @@ impl App {
     }
 
     fn mouse(&mut self, mouse: MouseEvent) {
-        if self.overlay.is_some() || self.job.is_some() {
-            return;
+        if self.overlay.is_some() {
+            return self.overlay_mouse(mouse);
         }
-        let (_, body) = self.body_size();
-        if let Some(editor) = &mut self.editor {
-            if editor.keybar.is_none() || mouse.row < body {
-                editor.nvim.mouse(mouse);
+        let area = self.area();
+        if let Some(job) = &mut self.job {
+            if job.dialog.mouse(area, mouse) != DialogResult::Open {
+                job.handle.cancel();
             }
             return;
         }
-        let areas = panel_areas(self.area());
+        let (_, body) = self.body_size();
+        let has_keybar = self.editor.as_ref().is_none_or(|e| e.keybar.is_some());
+        if has_keybar && mouse.row >= body {
+            let bar = Rect { y: body, height: 1, ..area };
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(n) = keybar::hit(bar, mouse.column, mouse.row)
+            {
+                self.key(KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE));
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            return editor.nvim.mouse(mouse);
+        }
+        let areas = panel_areas(area);
         let at = Position { x: mouse.column, y: mouse.row };
         let Some(side) = [Side::Left, Side::Right]
             .into_iter()

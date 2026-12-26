@@ -13,7 +13,7 @@ are your own unmodified `nvim`, drawn inside the app.
 ║docs              │                   ║║docs              │                   ║
 ╚══════ 290 938 bytes in 5 files ══════╝╚══════ 290 938 bytes in 5 files ══════╝
 ~$
-1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9Menu   10Quit
+1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9ConfMn 10Quit
 ```
 
 ## Build and run

@@ -327,3 +327,16 @@ fn outside_changes_and_resizes_show_up() {
     app.wait_gone("Commands");
     app.quit();
 }
+
+#[test]
+fn the_mouse_works() {
+    let mut app = App::start(&[]);
+    // SGR mouse: column and row count from 1. F10 is in the last eight columns.
+    app.send("\x1b[<0;76;24M\x1b[<0;76;24m");
+    app.wait("Do you want to quit");
+    app.send("\x1b");
+    app.wait_gone("Do you want to quit");
+    app.send("\x1b[<2;3;4M\x1b[<2;3;4m");
+    app.wait("6 bytes in 1 file");
+    app.quit();
+}
