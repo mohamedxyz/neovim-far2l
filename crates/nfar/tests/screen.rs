@@ -320,9 +320,9 @@ fn outside_changes_and_resizes_show_up() {
     app.send(F9);
     app.wait("Commands");
     // The first Esc closes the drop-down, the second the menu bar.
-    app.wait("Quick");
+    app.wait("Sort by size");
     app.send("\x1b");
-    app.wait_gone("Quick");
+    app.wait_gone("Sort by size");
     app.send("\x1b");
     app.wait_gone("Commands");
     app.quit();
