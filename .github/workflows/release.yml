@@ -2,6 +2,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A rehearsal: builds and tests every download, publishes nothing.
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -19,12 +21,16 @@ jobs:
       run:
         shell: bash
     env:
+      PYTHONUTF8: 1
       # No separate Visual C++ runtime to install.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag matches the version
-        run: test "$GITHUB_REF_NAME" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "nfar").version')"
+        run: |
+          version="v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "nfar").version' | tr -d '\r')"
+          [ "$GITHUB_REF_TYPE" != tag ] || test "$GITHUB_REF_NAME" = "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Install tools
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -42,7 +48,7 @@ jobs:
       - name: Build and pack
         run: |
           cargo build --release --locked -p nfar --target ${{ matrix.target }}
-          dir="nfar-$GITHUB_REF_NAME-${{ matrix.name }}"
+          dir="nfar-$VERSION-${{ matrix.name }}"
           mkdir "$dir"
           exe=nfar; [ "$RUNNER_OS" != Windows ] || exe=nfar.exe
           cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE "$dir"
@@ -58,6 +64,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

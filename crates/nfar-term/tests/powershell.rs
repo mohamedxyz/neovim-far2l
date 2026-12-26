@@ -336,7 +336,7 @@ fn keys_colours_wide_characters_and_size() {
         t.wrote(&t.path("up"), "xx");
 
         // AltGr arrives as Ctrl+Alt with the character.
-        t.typed("Set-Content -NoNewline -LiteralPath at -Value 'a");
+        t.typed("Set-Content -NoNewline -Encoding utf8 -LiteralPath at -Value 'a");
         t.key(KeyCode::Char('@'), Mods::CONTROL | Mods::ALT);
         t.typed("ż'\n");
         t.wrote(&t.path("at"), "a@ż");
@@ -352,8 +352,9 @@ fn keys_colours_wide_characters_and_size() {
 fn a_paste_without_a_newline_does_not_run() {
     for program in shells() {
         let mut t = start(&program);
-        t.shell.paste(&write("pasted", "yes"));
-        t.see("-Value yes");
+        // Short enough not to wrap.
+        t.shell.paste("Set-Content -NoNewline pasted yes");
+        t.see("pasted yes");
         std::thread::sleep(Duration::from_secs(1));
         assert!(!t.path("pasted").exists(), "{}", t.screen());
         t.typed("\n");

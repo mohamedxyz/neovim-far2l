@@ -110,7 +110,11 @@ impl App {
     }
 
     fn text(&self) -> String {
-        self.screen.lock().unwrap().screen().contents()
+        // Not `contents`: it joins full rows that arrived without a line break,
+        // which is how the Windows console sends them.
+        let parser = self.screen.lock().unwrap();
+        let screen = parser.screen();
+        screen.rows(0, screen.size().1.get()).collect::<Vec<_>>().join("\n")
     }
 
     #[track_caller]
