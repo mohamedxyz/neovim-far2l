@@ -22,8 +22,11 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
-    /// Unix permission bits.
+    /// Unix permission bits. On Windows only the execute bits mean anything:
+    /// they are set for programs and scripts, judged by extension.
     pub mode: u32,
+    /// Dot files, and on Windows also files with the hidden attribute.
+    pub hidden: bool,
     pub owner: String,
     pub group: String,
     pub link_target: Option<PathBuf>,
@@ -34,7 +37,7 @@ impl FileEntry {
         self.kind == FileKind::Parent
     }
     pub fn is_hidden(&self) -> bool {
-        !self.is_parent() && self.name.as_encoded_bytes().starts_with(b".")
+        !self.is_parent() && self.hidden
     }
     pub fn is_executable(&self) -> bool {
         !self.is_dir && self.mode & 0o111 != 0
@@ -156,6 +159,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 mode: 0,
+                hidden: false,
                 owner: String::new(),
                 group: String::new(),
                 link_target: None,

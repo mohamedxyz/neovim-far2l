@@ -39,6 +39,8 @@ pub enum Command {
     SelectGroup,
     UnselectGroup,
     InvertSelection,
+    /// Pick a drive (Windows) or a well-known place for a panel.
+    ChangeDrive,
     GoRoot,
     GoHome,
     /// Point the other panel at this panel's directory.

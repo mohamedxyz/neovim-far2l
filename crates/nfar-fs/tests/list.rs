@@ -75,6 +75,7 @@ fn entry(name: &str, kind: FileKind, size: u64, secs: u64) -> FileEntry {
         size,
         modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
         mode: 0,
+        hidden: name.starts_with('.') && kind != FileKind::Parent,
         owner: String::new(),
         group: String::new(),
         link_target: None,

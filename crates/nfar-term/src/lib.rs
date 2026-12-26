@@ -400,6 +400,14 @@ fn command_line(cwd: &Path, line: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
+/// The command line that starts the program `name` from the current directory,
+/// or `None` if the name cannot be typed.
+pub fn launch_line(name: &OsStr) -> Option<String> {
+    let mut path = OsString::from("./");
+    path.push(name);
+    quote(&path).into_string().ok()
+}
+
 /// Quote one argument for a POSIX shell.
 pub fn quote(arg: &OsStr) -> OsString {
     let mut out = vec![b'\''];

@@ -16,6 +16,7 @@ struct Names {
 
 impl Names {
     fn entry(&mut self, name: OsString, kind: FileKind, meta: Option<&Metadata>) -> FileEntry {
+        let hidden = kind != FileKind::Parent && name.as_encoded_bytes().starts_with(b".");
         let mut e = FileEntry {
             name,
             kind,
@@ -23,6 +24,7 @@ impl Names {
             size: 0,
             modified: None,
             mode: 0,
+            hidden,
             owner: String::new(),
             group: String::new(),
             link_target: None,

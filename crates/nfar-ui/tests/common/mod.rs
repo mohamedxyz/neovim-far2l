@@ -31,6 +31,7 @@ pub fn entry(name: &str, kind: FileKind, size: u64, mode: u32) -> FileEntry {
         size,
         modified: Some(when()),
         mode,
+        hidden: name.starts_with('.') && kind != FileKind::Parent,
         owner: "me".into(),
         group: "me".into(),
         link_target: None,
