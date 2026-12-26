@@ -90,8 +90,7 @@ impl App {
                 }
             }
         });
-        let app = App { screen, writer, child, master: pty.master, root };
-        let mut app = app;
+        let mut app = App { screen, writer, child, master: pty.master, root };
         if cfg!(unix) {
             // crossterm asks the terminal what it supports; answer like a plain xterm.
             app.send("\x1b[?62c");
@@ -333,7 +332,7 @@ fn shell_takes_the_whole_screen() {
     let mut app = App::start(&[]);
     app.send("\x0f");
     app.wait_gone("║");
-    app.send("echo $((6 * 7))tada\r");
+    app.send(if cfg!(windows) { "\"$(6 * 7)tada\"\r" } else { "echo $((6 * 7))tada\r" });
     app.wait("42tada");
     app.send("\x0f");
     app.wait("║");

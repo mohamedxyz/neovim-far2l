@@ -1059,7 +1059,7 @@ impl App {
         let dir = self.panel().dir.clone();
         match self.ensure_shell() {
             // Typing into whatever is running would feed it the command as input.
-            Ok(shell) if shell.is_busy() => {
+            Ok(shell) if shell.is_busy() && !shell.is_starting() => {
                 self.error("Shell is busy", "Something is still running. Ctrl+O shows it.")
             }
             Ok(shell) => {

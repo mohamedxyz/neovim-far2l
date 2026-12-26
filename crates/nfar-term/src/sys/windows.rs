@@ -1,23 +1,17 @@
 use crate::pwsh;
 use crate::screen::Prompt;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use nfar_core::KeyModifiers;
 use portable_pty::{Child, CommandBuilder, MasterPty};
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
-};
 use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -112,36 +106,11 @@ pub fn quote(arg: &OsStr) -> OsString {
     OsString::from_wide(&out)
 }
 
-/// A job holding the shell and everything it starts.
-pub struct Process(Option<OwnedHandle>);
-
-fn job_for(child: &(dyn Child + Send + Sync)) -> Option<OwnedHandle> {
-    // SAFETY: no attributes, no name; the handle is checked and then owned.
-    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if handle.is_null() {
-        return None;
-    }
-    let job = unsafe { OwnedHandle::from_raw_handle(handle) };
-    // SAFETY: an all-zero limit structure is valid and means "no limits".
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the structure matches the class and its size; both handles are open.
-    let ok = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast::<c_void>(),
-            size_of_val(&info) as u32,
-        ) != 0
-            && AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()?) != 0
-    };
-    ok.then_some(job)
-}
+pub struct Process;
 
 impl Process {
-    pub fn new(child: &(dyn Child + Send + Sync)) -> Result<Self> {
-        child.process_id().context("shell without a process id")?;
-        Ok(Process(job_for(child)))
+    pub fn new(_child: &(dyn Child + Send + Sync)) -> Result<Self> {
+        Ok(Process)
     }
 
     /// There are no process groups, and a loop or a cmdlet starts no process;
@@ -150,24 +119,23 @@ impl Process {
         prompt.busy
     }
 
+    /// Closing the console ends every program in it, which also happens if we
+    /// die ourselves. Programs with windows of their own live on, as they do
+    /// when any terminal is closed: they may hold unsaved work.
     pub fn shutdown(
         &self,
         master: Box<dyn MasterPty + Send>,
         child: &mut (dyn Child + Send + Sync),
     ) {
-        if let Some(job) = &self.0 {
-            // SAFETY: the handle is open.
-            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        // Closing the console can block until its output is read. The reader
-        // thread does that, but do not let a stuck console hang the program.
+        // This can block until the console's output is read. The reader thread
+        // does that, but do not let a stuck console hang the program.
         let (done, closed) = mpsc::channel();
         thread::spawn(move || {
             drop(master);
             let _ = done.send(());
         });
         let _ = closed.recv_timeout(CLOSE_WAIT);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

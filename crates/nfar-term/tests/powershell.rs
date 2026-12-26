@@ -410,6 +410,26 @@ fn drop_leaves_no_process_behind_even_amid_output() {
 }
 
 #[test]
+fn programs_with_their_own_window_outlive_the_shell() {
+    for program in shells() {
+        let mut t = start(&program);
+        t.typed("$c = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru ");
+        t.typed("-WindowStyle Minimized\n");
+        t.idle();
+        t.run(&t.path(""), &write("pid", "\"$($c.Id)\""));
+        t.until("the pid", |t| fs::read_to_string(t.path("pid")).is_ok_and(|s| !s.is_empty()));
+        t.idle();
+        let pid = fs::read_to_string(t.path("pid")).unwrap();
+        let pid: u32 = pid.trim_start_matches('\u{feff}').trim().parse().unwrap();
+        drop(t);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!gone(pid));
+        let mut kill = std::process::Command::new("taskkill");
+        assert!(kill.args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
+    }
+}
+
+#[test]
 fn a_bad_directory_is_an_error() {
     assert!(Shell::spawn(Path::new("Z:\\no\\such\\dir"), 80, 24, || {}).is_err());
 }

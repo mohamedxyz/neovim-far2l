@@ -60,8 +60,8 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Start `$SHELL` (or `/bin/sh`), or on Windows PowerShell, in a pty. `wake` is called from a background
-    /// thread on output and on exit.
+    /// Start `$SHELL` (or `/bin/sh`), or on Windows PowerShell, in a pty.
+    /// `wake` is called from a background thread on output and on exit.
     pub fn spawn(
         cwd: &Path,
         width: u16,
