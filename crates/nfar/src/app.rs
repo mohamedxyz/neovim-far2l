@@ -59,7 +59,7 @@ enum Ask {
 }
 
 enum Overlay {
-    Dialog(Dialog, Ask),
+    Dialog(Box<Dialog>, Ask),
     Menu(TopMenu),
     UserMenu(ListMenu),
 }
@@ -527,7 +527,7 @@ impl App {
     }
 
     fn ask(&mut self, dialog: Dialog, ask: Ask) {
-        self.overlay = Some(Overlay::Dialog(dialog, ask));
+        self.overlay = Some(Overlay::Dialog(Box::new(dialog), ask));
     }
 
     fn info(&mut self, title: &str, lines: Vec<String>) {
@@ -563,10 +563,11 @@ impl App {
                 }
                 // The text is a lossy rendering; keep the exact path if untouched.
                 let dest = if text == shown { dest } else { self.resolve(&text) };
-                if text.ends_with('/') && !dest.is_dir() {
-                    if let Err(e) = nfar_fs::make_folder(&dest) {
-                        return self.error("Error", format!("{e:#}"));
-                    }
+                if text.ends_with('/')
+                    && !dest.is_dir()
+                    && let Err(e) = nfar_fs::make_folder(&dest)
+                {
+                    return self.error("Error", format!("{e:#}"));
                 }
                 self.start_job(if moving {
                     JobRequest::Move { sources, dest }

@@ -772,10 +772,12 @@ dependencies = [
  "nfar-nvim",
  "nfar-term",
  "nfar-ui",
+ "portable-pty",
  "ratatui",
  "serde",
  "tempfile",
  "toml",
+ "vt100",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::fs;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +20,10 @@ const F10: &str = "\x1b[21~";
 const SHIFT_F8: &str = "\x1b[19;2~";
 const DOWN: &str = "\x1b[B";
 const INSERT: &str = "\x1b[2~";
+
+fn size(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap()
+}
 
 struct App {
     screen: Arc<Mutex<vt100::Parser>>,
@@ -65,7 +70,7 @@ impl App {
         let child = pty.slave.spawn_command(command).unwrap();
         let mut reader = pty.master.try_clone_reader().unwrap();
         let writer = pty.master.take_writer().unwrap();
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(24, 80, 0)));
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(size(24), size(80), 0)));
         let output = screen.clone();
         std::thread::spawn(move || {
             let mut buf = [0; 8192];
@@ -306,14 +311,18 @@ fn outside_changes_and_resizes_show_up() {
     let mut app = App::start(&[]);
     fs::write(app.path("left/late.txt"), "").unwrap();
     app.wait("late.txt");
-    let size = PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 };
-    app.screen.lock().unwrap().screen_mut().set_size(30, 100);
-    app.master.resize(size).unwrap();
+    let bigger = PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 };
+    app.screen.lock().unwrap().screen_mut().set_size(size(30), size(100));
+    app.master.resize(bigger).unwrap();
     app.until("wider screen", || {
         app.text().lines().next().is_some_and(|l| l.chars().count() == 100)
     });
     app.send(F9);
     app.wait("Commands");
+    // The first Esc closes the drop-down, the second the menu bar.
+    app.wait("Quick");
+    app.send("\x1b");
+    app.wait_gone("Quick");
     app.send("\x1b");
     app.wait_gone("Commands");
     app.quit();
