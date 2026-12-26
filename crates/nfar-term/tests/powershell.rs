@@ -352,8 +352,9 @@ fn keys_colours_wide_characters_and_size() {
 fn a_paste_without_a_newline_does_not_run() {
     for program in shells() {
         let mut t = start(&program);
-        // Short enough not to wrap.
-        t.shell.paste("Set-Content -NoNewline pasted yes");
+        // Short enough not to wrap. With the switch first, PowerShell takes
+        // `yes` for the file name.
+        t.shell.paste("Set-Content pasted yes -NoNewline");
         t.see("pasted yes");
         std::thread::sleep(Duration::from_secs(1));
         assert!(!t.path("pasted").exists(), "{}", t.screen());

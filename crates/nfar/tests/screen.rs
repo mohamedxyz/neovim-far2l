@@ -190,7 +190,8 @@ fn edits_and_saves_in_neovim() {
     app.wait("hello alpha");
     app.send(F2);
     let file = app.path("left/a.txt");
-    app.until("saved file", || fs::read_to_string(&file).unwrap() == "hello alpha\n");
+    // Neovim may swap the file while saving, so it can be missing for a moment.
+    app.until("saved file", || fs::read_to_string(&file).is_ok_and(|t| t == "hello alpha\n"));
     app.send(F10);
     app.wait("5Copy");
     app.quit();
