@@ -10,7 +10,7 @@ pub fn key(event: KeyEvent) -> Option<String> {
     let mut mods = event.modifiers;
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let name: String = match event.code {
-        KeyCode::Char(c) => return Some(character(c, mods)),
+        KeyCode::Char(c) => return Some(character(c, crate::sys::char_mods(c, mods))),
         KeyCode::Enter => "CR".into(),
         KeyCode::Tab => "Tab".into(),
         KeyCode::BackTab => {
