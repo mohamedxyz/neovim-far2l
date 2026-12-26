@@ -1,4 +1,6 @@
 //! Against real `/bin/sh` and `bash`, with a throwaway HOME.
+//! `powershell.rs` is the Windows counterpart.
+#![cfg(unix)]
 
 use nfar_core::{KeyCode, KeyEvent, KeyModifiers as Mods, Rgb};
 use nfar_term::{Shell, quote};

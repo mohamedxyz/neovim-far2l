@@ -91,8 +91,43 @@ pub fn grid(screen: &vt100::Screen) -> CellGrid {
     grid
 }
 
+/// What is known of a shell that announces its prompts with a marker. Without
+/// one (`marker` is `None`) nothing here ever changes.
+#[derive(Clone)]
+pub struct Prompt {
+    marker: Option<String>,
+    seen: bool,
+    pub busy: bool,
+    /// A command line waiting for the first prompt.
+    pub queued: Option<Vec<u8>>,
+}
+
+impl Prompt {
+    pub fn new(marker: Option<String>) -> Self {
+        Prompt { busy: marker.is_some(), marker, seen: false, queued: None }
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.marker.is_some() && !self.seen
+    }
+
+    /// A line was handed to the shell.
+    pub fn entered(&mut self) {
+        self.busy = self.marker.is_some();
+    }
+}
+
 /// Answers status queries; some shells wait for them before showing a prompt.
-pub struct Replies(pub Sender<crate::Input>);
+/// Also watches for the prompt marker.
+#[derive(Clone)]
+pub struct Replies {
+    pub input: Sender<crate::Input>,
+    pub prompt: Prompt,
+}
+
+/// The OSC number of the prompt marker, followed by a per-shell token so that
+/// text printed by a program is not taken for one.
+pub const MARKER_OSC: &str = "7791";
 
 impl vt100::Callbacks for Replies {
     fn unhandled_csi(
@@ -114,6 +149,40 @@ impl vt100::Callbacks for Replies {
             (Some(b'>'), 'c', 0) => "\x1b[>0;0;0c".into(),
             _ => return,
         };
-        let _ = self.0.send(crate::Input::Bytes(reply.into_bytes()));
+        let _ = self.input.send(crate::Input::Bytes(reply.into_bytes()));
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        let [number, token] = params else { return };
+        let prompt = &mut self.prompt;
+        let ours = prompt.marker.as_ref().is_some_and(|m| m.as_bytes() == *token);
+        if *number == MARKER_OSC.as_bytes() && ours {
+            prompt.seen = true;
+            match prompt.queued.take() {
+                Some(line) => drop(self.input.send(crate::Input::Bytes(line))),
+                None => prompt.busy = false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_marker_ends_busy_and_releases_the_queued_line() {
+        let (input, sent) = std::sync::mpsc::channel();
+        let replies = Replies { input, prompt: Prompt::new(Some("t0k".into())) };
+        let one = std::num::NonZeroU16::MIN;
+        let mut parser = vt100::Parser::new_with_callbacks(one, one, 0, replies);
+        parser.callbacks_mut().prompt.queued = Some(b"ls\r".to_vec());
+        parser.process(b"\x1b]7791;other\x07\x1b]0;t0k\x07");
+        assert!(parser.callbacks().prompt.is_starting() && parser.callbacks().prompt.busy);
+        parser.process(b"\x1b]7791;t0k\x07");
+        assert!(parser.callbacks().prompt.busy, "now running the queued line");
+        assert!(matches!(sent.try_recv(), Ok(crate::Input::Bytes(b)) if b == b"ls\r"));
+        parser.process(b"\x1b]7791;t0k\x1b\\");
+        assert!(!parser.callbacks().prompt.busy && !parser.callbacks().prompt.is_starting());
     }
 }

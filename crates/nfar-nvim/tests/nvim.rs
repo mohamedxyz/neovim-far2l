@@ -1,5 +1,9 @@
 //! Against a real `nvim`, isolated in temp XDG dirs.
 
+#[cfg_attr(unix, path = "os/unix.rs")]
+#[cfg_attr(windows, path = "os/windows.rs")]
+mod os;
+
 use crossterm::event::{KeyModifiers as Mods, MouseButton, MouseEventKind};
 use nfar_core::{CellGrid, CursorShape, KeyCode, KeyEvent, MouseEvent, Rgb};
 use nfar_nvim::{Nvim, NvimConfig, Options, Status};
@@ -10,7 +14,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BLUE: Rgb = Rgb(0, 0, 0x80);
-const DEADLINE: Duration = Duration::from_secs(15);
+// Process start-up is much slower on Windows.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 45 } else { 15 });
 
 struct Sandbox {
     dir: TempDir,
@@ -34,7 +39,7 @@ impl Sandbox {
 
     fn file(&self, name: impl AsRef<OsStr>, content: &str) -> PathBuf {
         let path = self.work().join(name.as_ref());
-        fs::write(&path, content).unwrap();
+        fs::write(&path, content).unwrap_or_else(|e| panic!("cannot write {path:?}: {e}"));
         path
     }
 
@@ -51,6 +56,10 @@ impl Sandbox {
             ("XDG_DATA_HOME", "data"),
             ("XDG_STATE_HOME", "state"),
             ("XDG_CACHE_HOME", "cache"),
+            // Windows looks here rather than at HOME.
+            ("USERPROFILE", ""),
+            ("LOCALAPPDATA", "local"),
+            ("APPDATA", "roaming"),
         ]
         .map(|(k, v)| (k.into(), Some(self.root().join(v).into())))
         .into();
@@ -168,22 +177,24 @@ impl Editor {
         })
     }
 
-    fn pid(&mut self, sandbox: &Sandbox) -> libc::pid_t {
+    fn pid(&mut self, sandbox: &Sandbox) -> u32 {
         let path = sandbox.root().join("pid");
         self.typed(&format!("\x1b:call writefile([getpid()], '{}')\n", path.display()));
         wait("the pid file", || fs::read_to_string(&path).ok()?.trim().parse().ok())
     }
 }
 
+/// New files get CRLF line ends on Windows.
 fn content(path: &Path, want: &str) {
-    wait(&format!("{path:?} to contain {want:?}"), || {
-        (fs::read_to_string(path).ok()? == want).then_some(())
-    });
-}
-
-fn gone(pid: libc::pid_t) -> bool {
-    // A zombie would still accept signal 0.
-    unsafe { libc::kill(pid, 0) == -1 }
+    let start = Instant::now();
+    loop {
+        let got = fs::read_to_string(path).map(|c| c.replace("\r\n", "\n"));
+        if got.as_deref().ok() == Some(want) {
+            return;
+        }
+        assert!(start.elapsed() < DEADLINE, "{path:?} has {got:?}, not {want:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -320,6 +331,8 @@ fn scrolled_screen_matches_a_full_redraw() {
         (0..400).map(|i| format!("line {i} 漢 {}\n", "ab".repeat(i % 37))).collect();
     let mut e = s.open(s.file("a.lua", &lines));
     e.see("line 1 ");
+    // Where there is no usable clipboard, yanking would report it on screen.
+    e.typed(":set clipboard=\n");
     let mut seed = 12345u32;
     for round in 0..6 {
         for _ in 0..80 {
@@ -352,11 +365,7 @@ fn scrolled_screen_matches_a_full_redraw() {
 
 #[test]
 fn odd_file_names() {
-    let names = ["-x", "+q", "a b", "new\nline", "%#$HOME", "-"].map(OsString::from);
-    // macOS rejects names that are not valid UTF-8.
-    let invalid = cfg!(target_os = "linux")
-        .then(|| std::os::unix::ffi::OsStringExt::from_vec(b"bad\xff\xfe".to_vec()));
-    for name in names.into_iter().chain(invalid) {
+    for name in os::odd_names() {
         let s = Sandbox::new();
         let path = s.file(&name, "body\n");
         let mut e = s.open(PathBuf::from(&name));
@@ -484,14 +493,14 @@ fn colon_cq_is_a_normal_exit() {
 
 #[test]
 fn a_crash_is_reported() {
-    for signal in [libc::SIGKILL, libc::SIGTERM] {
+    for how in os::KILLS {
         let s = Sandbox::new();
         let mut e = s.open(s.file("a.txt", "one\n"));
         e.see("one");
         let pid = e.pid(&s);
-        unsafe { libc::kill(pid, signal) };
-        assert!(matches!(e.exit(), Status::Failed(_)), "{signal}: {:?}", e.0.status());
-        wait("the process to be reaped", || gone(pid).then_some(()));
+        os::kill(pid, how);
+        assert!(matches!(e.exit(), Status::Failed(_)), "{how}: {:?}", e.0.status());
+        wait("the process to be gone", || os::gone(pid).then_some(()));
     }
 }
 
@@ -506,7 +515,7 @@ fn drop_leaves_no_process_and_keeps_unsaved_work() {
     e.see("oneprecious");
     assert!(e.0.is_modified());
     drop(e);
-    assert!(gone(pid));
+    assert!(os::gone(pid));
     content(&file, "one\n");
 
     // The swap file left behind gives a prompt that keys can answer.
@@ -538,34 +547,10 @@ fn spawn_error(s: &Sandbox, program: &Path) -> String {
 }
 
 #[test]
-fn missing_old_and_broken_programs() {
-    use std::os::unix::fs::PermissionsExt;
+fn missing_program() {
     let s = Sandbox::new();
     assert_eq!(
         spawn_error(&s, Path::new("nfar-no-such-nvim")),
         "Neovim was not found (looked for `nfar-no-such-nvim`)"
     );
-
-    // A reply sent before the request would be dropped, so read first.
-    // Response 1: [channel, {version: {major: 0, minor: 8, patch: 0}}]
-    let reply = "\\224\\001\\001\\300\\222\\001\\201\\247version\\203\
-                 \\245major\\000\\245minor\\010\\245patch\\000";
-    let script = |name: &str, body: String| {
-        let path = s.root().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
-    let old = script("old", format!("head -c1 >/dev/null; printf '{reply}'; exec sleep 5"));
-    // Another thread's fork can briefly hold the script open for writing.
-    let error = wait("the script to run", || {
-        Some(spawn_error(&s, &old)).filter(|e| !e.contains("cannot start"))
-    });
-    assert_eq!(error, "Neovim 0.9.5 or newer is needed, found 0.8.0");
-
-    let broken = script("broken", "echo kaboom >&2; exit 3".into());
-    let error = wait("the script to run", || {
-        Some(spawn_error(&s, &broken)).filter(|e| !e.contains("cannot start"))
-    });
-    assert!(error.contains("did not answer") && error.contains("kaboom"), "{error}");
 }

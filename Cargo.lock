@@ -811,6 +811,7 @@ dependencies = [
  "nfar-core",
  "rmpv",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -824,6 +825,7 @@ dependencies = [
  "portable-pty",
  "tempfile",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

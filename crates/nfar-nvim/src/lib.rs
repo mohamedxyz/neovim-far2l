@@ -4,6 +4,10 @@ mod keys;
 mod rpc;
 mod runtime;
 mod screen;
+/// Everything that differs between operating systems.
+#[cfg_attr(unix, path = "sys/unix.rs")]
+#[cfg_attr(windows, path = "sys/windows.rs")]
+mod sys;
 
 use anyhow::{Context, Result, anyhow, bail};
 use nfar_core::{CellGrid, KeyEvent, MouseEvent};
@@ -12,9 +16,9 @@ use rpc::{field, lock};
 use screen::Screen;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufReader, Read};
-use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -66,7 +70,7 @@ pub struct Nvim {
     rpc: rpc::Client,
     screen: Arc<Mutex<Screen>>,
     status: Arc<Mutex<Status>>,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<sys::Process>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     size: (u16, u16),
 }
@@ -80,9 +84,10 @@ fn size(width: u16, height: u16) -> (u16, u16) {
 fn command(
     options: &Options,
     env: &[(OsString, Option<OsString>)],
-    runtime: &std::path::Path,
-) -> Command {
-    let mut cmd = Command::new(&options.program);
+    runtime: &Path,
+    path: Option<OsString>,
+) -> std::io::Result<Command> {
+    let mut cmd = sys::command(&options.program, path)?;
     cmd.arg("--embed");
     for name in ["NVIM", "NVIM_LISTEN_ADDRESS", "VIMINIT", "EXINIT", "NFAR_VIEW"] {
         cmd.env_remove(name);
@@ -108,7 +113,10 @@ fn command(
     if options.far_keys && !bundled {
         cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/far_keys.lua')"]);
     }
+    let cwd = sys::child_cwd(&options.cwd);
     if let Some(file) = &options.file {
+        // A relative name must keep its meaning if nvim starts elsewhere.
+        let file = if cwd == options.cwd { file.clone() } else { options.cwd.join(file) };
         cmd.arg("--").arg(file);
     }
     for (name, value) in env {
@@ -117,34 +125,12 @@ fn command(
             None => cmd.env_remove(name),
         };
     }
-    cmd.current_dir(&options.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd
+    cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    Ok(cmd)
 }
 
 fn stderr_text(stderr: &Mutex<Vec<u8>>) -> String {
     String::from_utf8_lossy(&lock(stderr)).trim().to_owned()
-}
-
-fn verdict(exit: Option<ExitStatus>, drawn: bool, stderr: &str) -> Status {
-    let failed = |what: String| {
-        Status::Failed(if stderr.is_empty() { what } else { format!("{what}\n{stderr}") })
-    };
-    match exit {
-        None => failed("Lost track of Neovim".into()),
-        Some(exit) => match (exit.signal(), exit.code()) {
-            (Some(signal), _) => failed(format!("Neovim was killed by signal {signal}")),
-            // It catches some signals itself and exits with a plain code.
-            _ if stderr.contains("Caught deadly signal") => failed("Neovim was stopped".into()),
-            // A later non-zero exit is deliberate (`:cq`).
-            (_, Some(code)) if code != 0 && !drawn && !stderr.is_empty() => {
-                failed(format!("Neovim failed to start (exit code {code})"))
-            }
-            _ => Status::Exited,
-        },
-    }
 }
 
 fn check_version(info: &Value) -> Result<()> {
@@ -176,27 +162,25 @@ impl Nvim {
         env: &[(OsString, Option<OsString>)],
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self> {
-        let runtime = runtime::install(&|name: &str| match env
-            .iter()
-            .find(|(n, _)| n == OsStr::new(name))
-        {
+        let var = |name: &str| match env.iter().find(|(n, _)| n == OsStr::new(name)) {
             Some((_, value)) => value.clone(),
             None => std::env::var_os(name),
-        })?;
+        };
+        let runtime = runtime::install(&var)?;
         if !options.cwd.is_dir() {
             bail!("{} is not a directory", options.cwd.display());
         }
         let program = options.program.display().to_string();
-        let mut child = command(&options, env, &runtime).spawn().map_err(|e| {
+        let spawned = command(&options, env, &runtime, var("PATH"))
+            .and_then(|mut c| sys::Process::spawn(&mut c));
+        let mut child = spawned.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow!("Neovim was not found (looked for `{program}`)")
             } else {
                 anyhow!(e).context(format!("cannot start `{program}`"))
             }
         })?;
-        let stdin = child.stdin.take().context("no stdin pipe")?;
-        let stdout = child.stdout.take().context("no stdout pipe")?;
-        let mut errors = child.stderr.take().context("no stderr pipe")?;
+        let (stdin, stdout, mut errors) = child.pipes().context("Neovim without pipes")?;
 
         let (width, height) = size(options.width, options.height);
         let mut nvim = Nvim {
@@ -221,17 +205,22 @@ impl Nvim {
 
         let wake: Wake = Arc::new(Mutex::new(Box::new(wake)));
         let reader = nvim.rpc.reader();
+        // Set if nvim announces that it is quitting of its own accord.
+        let left = Arc::new(AtomicBool::new(false));
+        let leaving = left.clone();
         let (screen, status, child, on_frame) =
             (nvim.screen.clone(), nvim.status.clone(), nvim.child.clone(), wake.clone());
         let reader_thread = thread::spawn(move || {
             let result = reader.run(BufReader::new(stdout), |method, params| {
                 if method == "redraw" && lock(&screen).redraw(params) {
                     lock(&on_frame)();
+                } else if method == sys::LEAVING {
+                    leaving.store(true, Ordering::Relaxed);
                 }
             });
             if let Err(error) = result {
                 *lock(&status) = Status::Failed(format!("Neovim sent malformed data: {error}"));
-                let _ = lock(&child).kill();
+                lock(&child).kill();
                 lock(&on_frame)();
             }
         });
@@ -249,7 +238,7 @@ impl Nvim {
                 if reader_thread.is_finished()
                     && eof_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(3)
                 {
-                    let _ = lock(&child).kill();
+                    lock(&child).kill();
                 }
                 thread::sleep(POLL);
             };
@@ -263,7 +252,8 @@ impl Nvim {
             let drawn = lock(&screen).drawn;
             let mut status = lock(&status);
             if *status == Status::Running {
-                *status = verdict(exit, drawn, &stderr_text(&stderr));
+                let left = left.load(Ordering::Relaxed);
+                *status = sys::verdict(exit, drawn, &stderr_text(&stderr), left);
             }
             drop(status);
             lock(&wake)();
@@ -281,6 +271,7 @@ impl Nvim {
         check_version(&info)?;
         let ui = vec![("rgb".into(), true.into()), ("ext_linegrid".into(), true.into())];
         nvim.rpc.send("nvim_ui_attach", vec![width.into(), height.into(), Value::Map(ui)]);
+        sys::watch_exit(&mut nvim.rpc, &info);
         Ok(nvim)
     }
 
@@ -351,19 +342,6 @@ impl Nvim {
 
 impl Drop for Nvim {
     fn drop(&mut self) {
-        let mut child = lock(&self.child);
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        // SIGTERM rather than only closing the channel: nvim's handler syncs the
-        // swap files of modified buffers to disk before it leaves.
-        // Safe from pid reuse: not reaped, and we hold the lock that reaps.
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + GRACE;
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        lock(&self.child).shutdown(&mut self.rpc, GRACE);
     }
 }

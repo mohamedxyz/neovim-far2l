@@ -20,6 +20,8 @@ pub enum Out {
     Message(Value),
     /// Only the latest of a run of these is sent.
     Resize(u64, u16, u16),
+    /// Close nvim's input.
+    Close,
 }
 
 type Reply = Result<Value, String>;
@@ -74,6 +76,12 @@ impl Client {
         })?
     }
 
+    /// Close the channel once what is queued has been written.
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn close(&mut self) {
+        let _ = self.tx.send(Out::Close);
+    }
+
     /// The reading half, to be run on its own thread.
     pub fn reader(&self) -> Reader {
         Reader { tx: self.tx.clone(), pending: self.pending.clone() }
@@ -84,6 +92,7 @@ fn write_loop(mut writer: impl Write, rx: Receiver<Out>) {
     let mut held = None;
     while let Some(out) = held.take().or_else(|| rx.recv().ok()) {
         let message = match out {
+            Out::Close => break,
             Out::Message(m) => m,
             Out::Resize(mut id, mut w, mut h) => {
                 for next in rx.try_iter() {
@@ -114,7 +123,7 @@ pub struct Reader {
 
 impl Reader {
     /// Read until the stream ends (`Ok`) or turns to garbage (`Err`).
-    /// `notify` gets each notification's method and parameters.
+    /// `notify` gets the method and parameters of everything nvim sends.
     pub fn run(
         self,
         input: impl BufRead,
@@ -159,7 +168,12 @@ impl Reader {
         let bad = || "unexpected message".to_owned();
         let parts = message.as_array().ok_or_else(bad)?;
         match (parts.first().and_then(Value::as_u64), parts.as_slice()) {
-            (Some(0), [_, id, _, _]) => {
+            (Some(0), [_, id, method, params]) => {
+                // nvim waits for the answer, which makes this the one way to
+                // hear from it reliably while it is exiting.
+                if let (Some(method), Some(params)) = (method.as_str(), params.as_array()) {
+                    notify(method, params);
+                }
                 let reply =
                     vec![1.into(), id.clone(), "nfar does not take requests".into(), Value::Nil];
                 let _ = self.tx.send(Out::Message(Value::Array(reply)));
