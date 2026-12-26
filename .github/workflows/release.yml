@@ -9,6 +9,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           # Static, so one file runs on any distribution.
@@ -64,7 +65,9 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
-    if: github.ref_type == 'tag'
+    # GitHub is often short of Mac machines. Publish without that build; running
+    # the failed job again adds it. Any other missing build stops the release.
+    if: always() && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -77,6 +80,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          for name in linux-x86_64.tar.gz linux-arm64.tar.gz windows-x86_64.zip; do
+            test -f "nfar-$GITHUB_REF_NAME-$name"
+          done
           sha256sum nfar-*.tar.gz nfar-*.zip > SHA256SUMS
           notes="docs/releases/$GITHUB_REF_NAME.md"
           title="nfar $GITHUB_REF_NAME"
