@@ -364,7 +364,17 @@ fn odd_file_names() {
         e.typed("Amore\x1b");
         e.key(KeyCode::F(2));
         content(&path, "bodymore\n");
-        assert_eq!(fs::read_dir(s.work()).unwrap().count(), 1, "{name:?}");
+        // Nothing else may stay behind. nvim can keep a backup while it writes.
+        let start = Instant::now();
+        loop {
+            let entries = fs::read_dir(s.work()).unwrap();
+            let names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+            if names == [name.as_os_str()] {
+                break;
+            }
+            assert!(start.elapsed() < DEADLINE, "{name:?} left {names:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -498,7 +508,9 @@ fn drop_leaves_no_process_and_keeps_unsaved_work() {
     content(&file, "one\n");
 
     // The swap file left behind gives a prompt that keys can answer.
-    let mut e = s.open(file.clone());
+    // Tall enough that long temporary paths don't bring up the pager first.
+    let mut e =
+        s.spawn(Options { height: 50, ..s.options(NvimConfig::Bundled, Some(file.clone())) });
     e.see("(R)ecover");
     e.typed("r");
     e.see("Press ENTER");
