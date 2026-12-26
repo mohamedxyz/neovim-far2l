@@ -135,7 +135,7 @@ fn top_menu() {
     // Right of the right menu is the left one; Up wraps to its last item.
     m.key(key(K::Right));
     m.key(key(K::Up));
-    assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::ToggleLeft, Some(Side::Left)));
+    assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::ChangeDrive, Some(Side::Left)));
     m.key(key(K::Right));
     m.key(key(K::Down));
     assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::Edit, None));
