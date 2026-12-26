@@ -19,4 +19,6 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: always()
       - run: cargo test --workspace --locked
+        if: always()

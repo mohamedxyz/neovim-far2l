@@ -1,0 +1,62 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # Static, so one file runs on any distribution.
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-apple-silicon }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "nfar").version')"
+      - name: Install tools
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y neovim musl-tools
+          else
+            brew install neovim
+          fi
+          rustup update stable && rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: Test
+        run: cargo test --release --workspace --locked --target ${{ matrix.target }}
+      - name: Build and pack
+        run: |
+          cargo build --release --locked -p nfar --target ${{ matrix.target }}
+          dir="nfar-$GITHUB_REF_NAME-${{ matrix.name }}"
+          mkdir "$dir"
+          cp "target/${{ matrix.target }}/release/nfar" README.md LICENSE "$dir"
+          python3 scripts/licenses.py ${{ matrix.target }} > "$dir/THIRD-PARTY.txt"
+          "$dir/nfar" --version
+          tar czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: nfar-*.tar.gz
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum nfar-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --verify-tag --prerelease \
+            --title "nfar $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"

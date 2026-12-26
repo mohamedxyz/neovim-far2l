@@ -16,9 +16,12 @@ are your own unmodified `nvim`, drawn inside the app.
 1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9ConfMn 10Quit
 ```
 
-## Build and run
+## Install
 
-Needs Rust 1.91 or newer and Neovim 0.9.5 or newer.
+Needs Neovim 0.9.5 or newer. Ready-made builds for Linux and Apple silicon Macs
+are on the [releases page](https://github.com/mohamedxyz/neovim-far2l/releases).
+
+Or build it, with Rust 1.91 or newer:
 
 ```sh
 cargo install --path crates/nfar

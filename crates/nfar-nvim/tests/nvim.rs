@@ -352,11 +352,11 @@ fn scrolled_screen_matches_a_full_redraw() {
 
 #[test]
 fn odd_file_names() {
-    let mut names: Vec<OsString> =
-        ["-x", "+q", "a b", "new\nline", "%#$HOME", "-"].map(OsString::from).into();
-    #[cfg(target_os = "linux")]
-    names.push(std::os::unix::ffi::OsStringExt::from_vec(b"bad\xff\xfe".to_vec()));
-    for name in names {
+    let names = ["-x", "+q", "a b", "new\nline", "%#$HOME", "-"].map(OsString::from);
+    // macOS rejects names that are not valid UTF-8.
+    let invalid = cfg!(target_os = "linux")
+        .then(|| std::os::unix::ffi::OsStringExt::from_vec(b"bad\xff\xfe".to_vec()));
+    for name in names.into_iter().chain(invalid) {
         let s = Sandbox::new();
         let path = s.file(&name, "body\n");
         let mut e = s.open(PathBuf::from(&name));
