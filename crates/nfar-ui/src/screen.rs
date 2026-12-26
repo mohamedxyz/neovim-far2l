@@ -44,7 +44,8 @@ pub fn draw_screen(area: Rect, buf: &mut Buffer, view: &ScreenView) -> Option<(u
     for side in [Side::Left, Side::Right] {
         let i = side.index();
         if view.visible[i] {
-            let reserve = if side == Side::Right { text::width(view.clock) } else { 0 };
+            let reserve =
+                if side == Side::Right { text::width(view.clock).saturating_sub(1) } else { 0 };
             let active = side == view.active;
             panel::draw_reserving(areas[i], buf, view.panels[i], active, reserve);
         }
@@ -74,10 +75,13 @@ fn command_line(row: Rect, buf: &mut Buffer, view: &ScreenView) -> Option<(u16, 
     let half = usize::from(row.width / 2);
     let dir = &view.panels[view.active.index()].dir;
     let max = half.saturating_sub(strings::PROMPT_SUFFIX.len());
-    let path = draw::shorten(&text::display_name(dir.as_os_str()), max);
+    let path = draw::shorten_start(&text::display_name(dir.as_os_str()), max);
     let prompt = format!("{path}{}", strings::PROMPT_SUFFIX);
     let used = draw::put(buf, row.x, row.y, &prompt, half, theme::COMMAND_LINE) as u16;
-    let field = Rect::new(row.x + used, row.y, row.width - used, 1);
+    let mark = row.right() - 1;
+    draw::put(buf, mark, row.y, strings::HISTORY_MARK, 1, theme::COMMAND_LINE);
+    let width = (row.width - used).saturating_sub(1);
+    let field = Rect::new(row.x + used, row.y, width, 1);
     view.command_line.draw(field, buf, theme::COMMAND_LINE)
 }
 

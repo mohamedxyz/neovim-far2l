@@ -122,7 +122,12 @@ pub fn shorten(s: &str, max: usize) -> String {
     }
     let keep = max - 3;
     let head = text::clip(s, keep / 2);
-    let mut room = keep - text::width(head);
+    format!("{head}...{}", tail(s, keep - text::width(head)))
+}
+
+/// The longest ending of `s` that fits in `max` columns.
+pub fn tail(s: &str, max: usize) -> &str {
+    let mut room = max;
     let mut start = s.len();
     for (i, g) in s.grapheme_indices(true).rev() {
         let w = text::width(g);
@@ -132,7 +137,18 @@ pub fn shorten(s: &str, max: usize) -> String {
         room -= w;
         start = i;
     }
-    format!("{head}...{}", &s[start..])
+    &s[start..]
+}
+
+/// Shorten from the start with `…`, as Far does with paths.
+pub fn shorten_start(s: &str, max: usize) -> String {
+    if text::width(s) <= max {
+        s.to_owned()
+    } else if max == 0 {
+        String::new()
+    } else {
+        format!("…{}", tail(s, max - 1))
+    }
 }
 
 /// Split a `&`-marked label into the shown text and the hotkey's byte offset.
@@ -197,6 +213,9 @@ mod tests {
         assert_eq!(shorten("abc", 3), "abc");
         assert_eq!(shorten("abcdef", 2), "..");
         assert!(text::width(&shorten("日本語日本語日本語", 10)) <= 10);
+        assert_eq!(shorten_start("/home/me/projects", 9), "…projects");
+        assert_eq!(shorten_start("abc", 3), "abc");
+        assert_eq!(shorten_start("日本語", 4), "…語");
     }
 
     #[test]

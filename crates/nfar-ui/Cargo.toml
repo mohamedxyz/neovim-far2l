@@ -9,6 +9,6 @@ rust-version.workspace = true
 nfar-core.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
-time.workspace = true
+libc.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true

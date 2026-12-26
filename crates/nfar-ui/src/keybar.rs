@@ -25,19 +25,33 @@ pub fn draw_editor(area: Rect, buf: &mut Buffer, view_only: bool) {
     row(area, buf, labels);
 }
 
+/// The column range of each key that fits in `area`, F1 first.
+fn slots(area: Rect) -> impl Iterator<Item = (u16, u16)> {
+    let count = u32::from(area.width / SLOT).clamp(1, 12);
+    let start = move |i: u32| area.x + (i * u32::from(area.width) / count) as u16;
+    (0..count).map(move |i| (start(i), start(i + 1)))
+}
+
+/// Number of the F-key under the pointer.
+pub fn hit(area: Rect, x: u16, y: u16) -> Option<u8> {
+    if area.is_empty() || y != area.y {
+        return None;
+    }
+    (1u8..)
+        .zip(slots(area))
+        .find_map(|(key, (start, end))| (start..end).contains(&x).then_some(key))
+}
+
 fn row(area: Rect, buf: &mut Buffer, labels: [&str; 12]) {
     if area.is_empty() {
         return;
     }
     draw::clear(buf, Rect { height: 1, ..area }, theme::KEYBAR_NUMBER);
-    let count = u32::from(area.width / SLOT).clamp(1, 12);
-    let start = |i: u32| area.x + (i * u32::from(area.width) / count) as u16;
-    for (i, label) in (0..count).zip(labels) {
-        let (x, end) = (start(i), start(i + 1));
+    for (i, ((x, end), label)) in slots(area).zip(labels).enumerate() {
         let number = (i + 1).to_string();
         let room = usize::from(end - x);
         let used = draw::put(buf, x, area.y, &number, room, theme::KEYBAR_NUMBER);
-        let gap = u16::from(i + 1 < count);
+        let gap = u16::from(end < area.right());
         let width = usize::from((end - x).saturating_sub(used as u16 + gap));
         let label = text::fit(label, width);
         let at = x + used as u16;
