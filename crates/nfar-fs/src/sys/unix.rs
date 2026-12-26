@@ -10,8 +10,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-/// Whether a job must not overwrite what it has itself just written.
-pub const CASE_COLLISION_GUARD: bool = false;
+/// Whether a job must not overwrite what it has itself just written. Mac disks
+/// usually ignore case, so two different sources can name one target.
+pub const CASE_COLLISION_GUARD: bool = cfg!(target_os = "macos");
 /// Whether watching a directory stops it being renamed or removed.
 pub const WATCHES_PIN_DIRECTORIES: bool = false;
 pub const SPECIAL_REFUSAL: &str = "special files (pipes, sockets, devices) are not copied";

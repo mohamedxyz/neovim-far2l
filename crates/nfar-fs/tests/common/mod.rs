@@ -45,6 +45,7 @@ pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> bool {
     let made = if leads_to_dir { symlink_dir(&target, link) } else { symlink_file(&target, link) };
     let real = made.is_ok() && is_link(link) && fs::read_link(link).is_ok();
     if !real {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "links must work on CI");
         eprintln!("skipped part: no symlinks here");
     }
     real
@@ -65,6 +66,7 @@ pub fn junction(target: &Path, link: &Path) -> bool {
         .is_ok_and(|o| o.status.success());
     let real = made && is_link(link);
     if !real {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "links must work on CI");
         eprintln!("skipped: no junctions here");
     }
     real

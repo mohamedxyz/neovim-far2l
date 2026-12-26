@@ -644,3 +644,20 @@ fn case_only_rename_of_one_entry() {
     let want = if wine() { "name" } else { "Name" };
     assert_eq!(tree(&d), [want]);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn sources_differing_only_in_case_do_not_overwrite_each_other() {
+    let (_t, d) = temp();
+    put(&d.join("one/Name"), "first");
+    put(&d.join("two/name"), "second");
+    fs::create_dir(d.join("out")).unwrap();
+    if !d.join("OUT").exists() {
+        return; // A disk where the two names are different files.
+    }
+    let (_job, rx) = job(mv(&[&d.join("one/Name"), &d.join("two/name")], &d.join("out")));
+    let r = drive(&rx, |_| Some(ConflictReply::OverwriteAll), |_| Some(ErrorReply::Skip));
+    assert_eq!((r.errors.len(), r.skipped), (1, 1));
+    assert_eq!(read(&d.join("out/name")), "first");
+    assert_eq!(read(&d.join("two/name")), "second");
+}
