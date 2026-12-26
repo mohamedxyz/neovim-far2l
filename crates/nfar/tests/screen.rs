@@ -118,6 +118,13 @@ impl App {
         self.until(&format!("hiding {text:?}"), || !self.text().contains(text));
     }
 
+    /// Wait for a file job to end. Its question, progress and conflict windows
+    /// all have a Cancel button, and swallow keys while they are open.
+    #[track_caller]
+    fn wait_job(&self) {
+        self.wait_gone("Cancel");
+    }
+
     #[track_caller]
     fn quit(mut self) {
         self.send(F10);
@@ -249,7 +256,7 @@ fn copies_selected_files_and_handles_conflicts() {
         fs::read(&a).is_ok_and(|t| t == b"alpha\n") && fs::read(&b).is_ok_and(|t| t == b"beta\n")
     });
 
-    app.wait("5Copy");
+    app.wait_job();
     fs::write(&a, "keep me").unwrap();
     app.send("\x1b[H");
     app.send(DOWN);
@@ -258,7 +265,7 @@ fn copies_selected_files_and_handles_conflicts() {
     app.send("\r");
     app.wait("already exists");
     app.send("s");
-    app.wait_gone("already exists");
+    app.wait_job();
     assert_eq!(fs::read_to_string(&a).unwrap(), "keep me");
     app.quit();
 }
@@ -281,12 +288,13 @@ fn renames_makes_folders_and_wipes() {
     let (old, new) = (app.path("left/a.txt"), app.path("left/c.txt"));
     app.until("rename", || new.is_file() && !old.exists());
 
-    app.wait("c.txt");
+    app.wait_job();
     app.send("\x1b[F");
     app.send(SHIFT_F8);
     app.wait("Delete \"c.txt\" for good");
     app.send("\r");
     app.until("wipe", || !new.exists());
+    app.wait_job();
     assert!(app.path("left/b.txt").exists());
     app.quit();
 }
