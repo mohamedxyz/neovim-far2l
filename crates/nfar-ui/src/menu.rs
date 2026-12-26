@@ -1,9 +1,83 @@
-use nfar_core::{Command, KeyEvent, Side};
+use crate::{draw, strings as s, theme};
+use nfar_core::{
+    Command, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, PanelState, Side, SortMode, ViewMode,
+    text,
+};
 use ratatui::{buffer::Buffer, layout::Rect};
+
+/// Label, shortcut and command. `None` is a divider.
+type Item = Option<(&'static str, &'static str, Command)>;
+
+const MENUS: usize = 5;
+const TITLES: [&str; MENUS] =
+    [s::MENU_LEFT, s::MENU_FILES, s::MENU_COMMANDS, s::MENU_OPTIONS, s::MENU_RIGHT];
+
+fn side_menu(toggle: Command, shortcut: &'static str) -> Vec<Item> {
+    use Command::{SetSort, SetView};
+    let sort = |label, key, mode| Some((label, key, SetSort(mode)));
+    vec![
+        Some((s::ITEM_BRIEF, "Ctrl-1", SetView(ViewMode::Brief))),
+        Some((s::ITEM_MEDIUM, "Ctrl-2", SetView(ViewMode::Medium))),
+        Some((s::ITEM_FULL, "Ctrl-3", SetView(ViewMode::Full))),
+        None,
+        sort(s::ITEM_SORT_NAME, "Ctrl-F3", SortMode::Name),
+        sort(s::ITEM_SORT_EXTENSION, "Ctrl-F4", SortMode::Extension),
+        sort(s::ITEM_SORT_MODIFIED, "Ctrl-F5", SortMode::Modified),
+        sort(s::ITEM_SORT_SIZE, "Ctrl-F6", SortMode::Size),
+        sort(s::ITEM_UNSORTED, "Ctrl-F7", SortMode::Unsorted),
+        None,
+        Some((s::ITEM_REREAD, "Ctrl-R", Command::Reread)),
+        Some((s::ITEM_PANEL_TOGGLE, shortcut, toggle)),
+    ]
+}
+
+fn items(menu: usize) -> Vec<Item> {
+    use Command as C;
+    match menu {
+        0 => side_menu(C::ToggleLeft, "Ctrl-F1"),
+        1 => vec![
+            Some((s::ITEM_VIEW, "F3", C::View)),
+            Some((s::ITEM_EDIT, "F4", C::Edit)),
+            Some((s::ITEM_COPY, "F5", C::Copy)),
+            Some((s::ITEM_MOVE, "F6", C::Move)),
+            Some((s::ITEM_MKDIR, "F7", C::MakeFolder)),
+            Some((s::ITEM_DELETE, "F8", C::Delete)),
+            Some((s::ITEM_WIPE, "Shift-Del", C::Wipe)),
+            None,
+            Some((s::ITEM_SELECT, "Gray +", C::SelectGroup)),
+            Some((s::ITEM_UNSELECT, "Gray -", C::UnselectGroup)),
+            Some((s::ITEM_INVERT, "Gray *", C::InvertSelection)),
+        ],
+        2 => vec![
+            Some((s::ITEM_USER_MENU, "F2", C::UserMenu)),
+            None,
+            Some((s::ITEM_SWAP, "Ctrl-U", C::SwapPanels)),
+            Some((s::ITEM_PANELS, "Ctrl-O", C::TogglePanels)),
+            Some((s::ITEM_SYNC, "", C::SyncOther)),
+            None,
+            Some((s::ITEM_HOME, "", C::GoHome)),
+            Some((s::ITEM_ROOT, "", C::GoRoot)),
+        ],
+        3 => vec![
+            Some((s::ITEM_HIDDEN, "Ctrl-H", C::ToggleHidden)),
+            None,
+            Some((s::ITEM_HELP, "F1", C::Help)),
+            Some((s::ITEM_QUIT, "F10", C::Quit)),
+        ],
+        _ => side_menu(C::ToggleRight, "Ctrl-F2"),
+    }
+}
 
 /// The F9 menu: Left, Files, Commands, Options, Right.
 #[derive(Debug, Clone)]
-pub struct TopMenu {}
+pub struct TopMenu {
+    menu: usize,
+    item: usize,
+    dropped: bool,
+    active: Side,
+    /// View, sort and hidden-files setting of each panel, for the check marks.
+    panels: Option<[(ViewMode, SortMode, bool); 2]>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuResult {
@@ -14,13 +88,269 @@ pub enum MenuResult {
 }
 
 impl TopMenu {
-    pub fn new(_active: Side) -> Self {
-        todo!()
+    pub fn new(active: Side) -> Self {
+        TopMenu {
+            menu: match active {
+                Side::Left => 0,
+                Side::Right => MENUS - 1,
+            },
+            item: 0,
+            dropped: true,
+            active,
+            panels: None,
+        }
     }
-    pub fn key(&mut self, _key: KeyEvent) -> MenuResult {
-        todo!()
+
+    /// Like `new`, with check marks showing each panel's current settings.
+    pub fn with_panels(active: Side, panels: [&PanelState; 2]) -> Self {
+        TopMenu {
+            panels: Some(panels.map(|p| (p.view, p.sort, p.show_hidden))),
+            ..Self::new(active)
+        }
     }
-    pub fn draw(&self, _area: Rect, _buf: &mut Buffer) {
-        todo!()
+
+    fn side(&self) -> Option<Side> {
+        match self.menu {
+            0 => Some(Side::Left),
+            4 => Some(Side::Right),
+            _ => None,
+        }
+    }
+
+    fn checked(&self, command: Command) -> bool {
+        let Some(panels) = self.panels else {
+            return false;
+        };
+        let (view, sort, hidden) = panels[self.side().unwrap_or(self.active).index()];
+        match command {
+            Command::SetView(v) => v == view,
+            Command::SetSort(m) => m == sort,
+            Command::ToggleHidden => hidden,
+            _ => false,
+        }
+    }
+
+    fn open(&mut self, menu: usize) {
+        self.menu = menu;
+        self.item = 0;
+    }
+
+    fn step(&mut self, forward: bool) {
+        let items = items(self.menu);
+        let n = items.len();
+        loop {
+            self.item = (self.item + if forward { 1 } else { n - 1 }) % n;
+            if items[self.item].is_some() {
+                break;
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> MenuResult {
+        if key.kind == KeyEventKind::Release {
+            return MenuResult::Open;
+        }
+        match key.code {
+            KeyCode::F(9 | 10) => return MenuResult::Closed,
+            KeyCode::Esc if self.dropped => self.dropped = false,
+            KeyCode::Esc => return MenuResult::Closed,
+            KeyCode::Left => self.open((self.menu + MENUS - 1) % MENUS),
+            KeyCode::Right => self.open((self.menu + 1) % MENUS),
+            KeyCode::Down | KeyCode::Up | KeyCode::Enter if !self.dropped => {
+                self.dropped = true;
+                self.item = 0;
+            }
+            KeyCode::Down => self.step(true),
+            KeyCode::Up => self.step(false),
+            KeyCode::Home if self.dropped => self.item = 0,
+            KeyCode::End if self.dropped => self.item = items(self.menu).len() - 1,
+            KeyCode::Enter => {
+                if let Some((_, _, command)) = items(self.menu)[self.item] {
+                    return MenuResult::Chosen(command, self.side());
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let is =
+                    |label: &str| draw::hotkey_of(label).is_some_and(|h| draw::same_letter(h, c));
+                if self.dropped {
+                    let hit = items(self.menu).into_iter().flatten().find(|(label, ..)| is(label));
+                    if let Some((_, _, command)) = hit {
+                        return MenuResult::Chosen(command, self.side());
+                    }
+                } else if let Some(i) = TITLES.iter().position(|t| is(t)) {
+                    self.open(i);
+                    self.dropped = true;
+                }
+            }
+            _ => {}
+        }
+        MenuResult::Open
+    }
+
+    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
+            return;
+        }
+        draw::clear(buf, Rect { height: 1, ..area }, theme::MENU_BAR);
+        let mut x = area.x.saturating_add(2);
+        let mut drop_x = x;
+        for (i, title) in TITLES.iter().enumerate() {
+            let width = text::width(&draw::mnemonic(title).0) + 4;
+            let (style, hot) = if i == self.menu {
+                drop_x = x;
+                (theme::MENU_CURRENT, theme::MENU_CURRENT_HOTKEY)
+            } else {
+                (theme::MENU_BAR, theme::MENU_HOTKEY)
+            };
+            if x < area.right() {
+                let room = width.min(usize::from(area.right() - x));
+                draw::run(buf, x, area.y, " ", room, style);
+                draw::label(buf, x + 2, area.y, title, width - 2, style, hot);
+            }
+            x = x.saturating_add(width as u16);
+        }
+        if self.dropped {
+            self.draw_drop(area, buf, drop_x);
+        }
+    }
+
+    fn draw_drop(&self, area: Rect, buf: &mut Buffer, x: u16) {
+        let items = items(self.menu);
+        let widest = |f: fn(&(&str, &str, Command)) -> usize| {
+            items.iter().flatten().map(f).max().unwrap_or(0)
+        };
+        let labels = widest(|(l, ..)| text::width(&draw::mnemonic(l).0));
+        let shortcuts = widest(|(_, k, _)| text::width(k));
+        let width = ((labels + shortcuts + 6) as u16).min(area.width);
+        let height = (items.len() as u16 + 2).min(area.height - 1);
+        if width < 2 || height < 2 {
+            return;
+        }
+        let x = x.min(area.right() - width);
+        let rect = Rect::new(x, area.y + 1, width, height);
+        draw::shadow(buf, rect);
+        draw::clear(buf, rect, theme::MENU);
+        draw::frame(buf, rect, theme::MENU);
+        let inner = usize::from(width - 2);
+        let visible = usize::from(height - 2);
+        let first = (self.item + 1).saturating_sub(visible.max(1));
+        let shown = items.iter().enumerate().skip(first).take(visible);
+        for (row, (i, item)) in shown.enumerate() {
+            let y = rect.y + 1 + row as u16;
+            let Some((label, shortcut, command)) = *item else {
+                draw::divider(buf, rect, y, theme::MENU);
+                continue;
+            };
+            let (style, hot) = if i == self.item {
+                (theme::MENU_CURRENT, theme::MENU_CURRENT_HOTKEY)
+            } else {
+                (theme::MENU, theme::MENU_HOTKEY)
+            };
+            draw::run(buf, x + 1, y, " ", inner, style);
+            if self.checked(command) {
+                draw::put(buf, x + 1, y, "√", inner, style);
+            }
+            draw::label(buf, x + 2, y, label, inner.saturating_sub(1), style, hot);
+            let at = labels + 2;
+            if at < inner {
+                draw::put(buf, x + 1 + at as u16, y, shortcut, inner - at, style);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListResult {
+    Open,
+    /// Index of the chosen item.
+    Chosen(usize),
+    Closed,
+}
+
+/// A centred list to pick from, such as the user menu. An item starting with
+/// `&` has the following letter as its hotkey.
+#[derive(Debug, Clone)]
+pub struct ListMenu {
+    title: String,
+    items: Vec<String>,
+    current: usize,
+}
+
+/// An item's shown text and hotkey. Only a leading `&` counts, so shell text
+/// such as `make && run` stays intact.
+fn entry(item: &str) -> (&str, Option<char>) {
+    match item.strip_prefix('&') {
+        Some(rest) => (rest, rest.chars().next()),
+        None => (item, None),
+    }
+}
+
+impl ListMenu {
+    pub fn new(title: &str, items: &[String]) -> Self {
+        ListMenu { title: title.to_owned(), items: items.to_vec(), current: 0 }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> ListResult {
+        if key.kind == KeyEventKind::Release {
+            return ListResult::Open;
+        }
+        let n = self.items.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::F(10) => return ListResult::Closed,
+            KeyCode::Enter if n > 0 => return ListResult::Chosen(self.current),
+            KeyCode::Up if n > 0 => self.current = (self.current + n - 1) % n,
+            KeyCode::Down if n > 0 => self.current = (self.current + 1) % n,
+            KeyCode::Home | KeyCode::PageUp => self.current = 0,
+            KeyCode::End | KeyCode::PageDown => self.current = n.saturating_sub(1),
+            KeyCode::Char(c) => {
+                let hit = self
+                    .items
+                    .iter()
+                    .position(|i| entry(i).1.is_some_and(|h| draw::same_letter(h, c)));
+                if let Some(i) = hit {
+                    return ListResult::Chosen(i);
+                }
+            }
+            _ => {}
+        }
+        ListResult::Open
+    }
+
+    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
+        let widest = self.items.iter().map(|i| text::width(entry(i).0)).max();
+        let wanted = widest.unwrap_or(0).max(text::width(&self.title) + 2) + 4;
+        let width = wanted.min(usize::from(area.width.saturating_sub(6))) as u16;
+        let rows = self.items.len().min(usize::from(area.height.saturating_sub(4)));
+        if width < 2 || rows == 0 {
+            return;
+        }
+        let height = rows as u16 + 2;
+        let x = area.x + (area.width - width) / 2;
+        let y = area.y + (area.height - height) / 2;
+        let rect = Rect::new(x, y, width, height);
+        draw::shadow(buf, rect);
+        draw::clear(buf, rect, theme::MENU);
+        draw::frame(buf, rect, theme::MENU);
+        let inner = usize::from(width - 2);
+        if !self.title.is_empty() {
+            let title = draw::shorten(&self.title, inner.saturating_sub(2));
+            draw::centered(buf, x + 1, y, inner, &format!(" {title} "), theme::MENU);
+        }
+        let first = (self.current + 1).saturating_sub(rows);
+        let shown = self.items.iter().enumerate().skip(first).take(rows);
+        for (row, (i, item)) in shown.enumerate() {
+            let y = y + 1 + row as u16;
+            let (style, hot) = if i == self.current {
+                (theme::MENU_CURRENT, theme::MENU_CURRENT_HOTKEY)
+            } else {
+                (theme::MENU, theme::MENU_HOTKEY)
+            };
+            draw::run(buf, x + 1, y, " ", inner, style);
+            let (label, hotkey) = entry(item);
+            let used = draw::put(buf, x + 2, y, label, inner.saturating_sub(2), style);
+            if let Some(h) = hotkey {
+                draw::put(buf, x + 2, y, h.encode_utf8(&mut [0; 4]), used, hot);
+            }
+        }
     }
 }

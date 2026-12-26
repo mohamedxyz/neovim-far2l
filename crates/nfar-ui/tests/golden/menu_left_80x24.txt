@@ -1,0 +1,49 @@
+    Left    Files    Commands    Options    Right                               
+║n╔════════════════════════════╗       ║║n     Name      │ Size │  Date  │Time ║
+║.║ Brief             Ctrl-1   ║       ║║..              │  Up  │26/12/26│18:24║
+║.║√Medium            Ctrl-2   ║       ║║.git            │Folder│26/12/26│18:24║
+║d║ Full              Ctrl-3   ║       ║║docs            │Folder│26/12/26│18:24║
+║s╟────────────────────────────╢       ║║src             │Folder│26/12/26│18:24║
+║.║√Sort by name      Ctrl-F3  ║       ║║.gitignore      │     8│26/12/26│18:24║
+║a║ Sort by extension Ctrl-F4  ║       ║║a very long file}    12│26/12/26│18:24║
+║b║ Sort by modified  Ctrl-F5  ║       ║║build         sh│   120│26/12/26│18:24║
+║C║ Sort by size      Ctrl-F6  ║       ║║Cargo       lock│280000│26/12/26│18:24║
+║C║ Unsorted          Ctrl-F7  ║       ║║Cargo       toml│   640│26/12/26│18:24║
+║l╟────────────────────────────╢       ║║latest          │Symlin│26/12/26│18:24║
+║R║ Re-read           Ctrl-R   ║       ║║README        md│ 10158│26/12/26│18:24║
+║ф║ Panel On/Off      Ctrl-F1  ║       ║║файл         txt│     1│26/12/26│18:24║
+║ ╚════════════════════════════╝       ║║日本語のとても長}     1│26/12/26│18:24║
+║f01.rs            │f18.rs             ║║f01           rs│     1│26/12/26│18:24║
+║f02.rs            │f19.rs             ║║f02           rs│     2│26/12/26│18:24║
+║f03.rs            │f20.rs             ║║f03           rs│     3│26/12/26│18:24║
+║f04.rs            │f21.rs             ║║f04           rs│     4│26/12/26│18:24║
+╟──────────────────┴───────────────────╢╟────────────────┴──────┴────────┴─────╢
+║src              Folder 26/12/26 18:24║║..                 Up   26/12/26 18:24║
+╚═════ 291 769 bytes in 49 files ══════╝╚═════ 291 769 bytes in 49 files ══════╝
+/home/me/projects/nfar$ cargo test                                              
+1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9Menu   10Quit  
+--- colours ---
+cckkKkkkkkccYccccccccYcccccccccccYccccccccccYccccccccccccccccccccccccccccccccccc
+.ymmmmmmmmmmmmmmmmmmmmmmmmmmmmmm.........y.....yyyy........yyyy....yyyy...yyyy..
+..mkKkkkkkkkkkkkkkkkkkkkkkkkkkkmss..............................................
+.hmmYmmmmmmmmmmmmmmmmmmmmmmmmmmmss.......hhhh.............hhhhhh.hhhhhhhh.hhhhh.
+.dmmYmmmmmmmmmmmmmmmmmmmmmmmmmmmss.......dddd.............dddddd.dddddddd.ddddd.
+.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmss.......ddd..............dddddd.dddddddd.ddddd.
+.hmmmmmmmmmmYmmmmmmmmmmmmmmmmmmmss.......hhhhhhhhhh.......hhhhhh.hhhhhhhh.hhhhh.
+..mmmmmmmmmmmYmmmmmmmmmmmmmmmmmmss.......................y......................
+.xmmmmmmmmmmmmYmmmmmmmmmmmmmmmmmss.......xxxxxxxxxxxxxxxx.xxxxxx.xxxxxxxx.xxxxx.
+..mmmmmmmmmmYmmmmmmmmmmmmmmmmmmmss..............................................
+..mmYmmmmmmmmmmmmmmmmmmmmmmmmmmmss..............................................
+..mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmss..............................................
+..mmYmmmmmmmmmmmmmmmmmmmmmmmmmmmss..............................................
+..mmYmmmmmmmmmmmmmmmmmmmmmmmmmmmss..............................................
+..mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmss.......................y......................
+....ssssssssssssssssssssssssssssss..............................................
+................................................................................
+................................................................................
+................................................................................
+................................................................................
+................................................................................
+................................................................................
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+nccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnncccccc
