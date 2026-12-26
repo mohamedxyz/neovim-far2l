@@ -245,7 +245,20 @@ fn rc_files_keys_colours_wide_characters_and_size() {
 }
 
 #[test]
-fn paste_stays_inside_brackets() {
+fn paste_is_bracketed_for_programs_that_ask() {
+    let mut t = start("/bin/sh");
+    t.typed("printf '\\033[?2004hrea%s' dy; cat -v\n");
+    t.see("ready");
+    t.shell.paste("one\x1b[201~two\n");
+    t.see("^[[200~onetwo");
+    t.typed("\n");
+    t.see("^[[201~");
+}
+
+// macOS ships bash 3.2, which is too old to know about bracketed paste.
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_does_not_run_in_bash() {
     let mut t = start("/bin/bash");
     t.shell.paste("echo one >p\x1b[201~\necho two >>p\n");
     t.see("echo two >>p");

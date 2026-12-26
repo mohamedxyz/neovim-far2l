@@ -20,5 +20,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         if: always()
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         if: always()
