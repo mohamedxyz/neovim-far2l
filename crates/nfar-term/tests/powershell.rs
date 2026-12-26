@@ -287,10 +287,13 @@ fn quoting_and_launching() {
 fn busy_covers_cmdlets_and_loops() {
     for program in shells() {
         let mut t = start(&program);
-        for command in ["Start-Sleep 30", "while ($true) { }"] {
-            t.typed(command);
-            t.key(KeyCode::Enter, Mods::NONE);
-            std::thread::sleep(Duration::from_secs(2));
+        for round in 0..20 {
+            let command = ["Start-Sleep 300", "while ($true) { }"][round % 2];
+            // Until the command runs, Ctrl+C is a key for the line editor. So wait
+            // for a sign of life: a fixed pause is not enough on a busy machine.
+            t.typed(&format!("Write-Host ('r' + {round} + 'n'); {command}\n"));
+            t.see(&format!("r{round}n"));
+            std::thread::sleep(Duration::from_millis(300));
             assert!(t.shell.is_busy(), "{command}:\n{}", t.screen());
             t.key(KeyCode::Char('c'), Mods::CONTROL);
             t.idle();
