@@ -6,10 +6,10 @@
 
 use super::remove::children;
 use super::{Cancelled, Conflict, Flow, Job};
-use crate::sys;
-use std::fs::{self, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use crate::sys::{self, CopyError, Kind};
+use crate::watch;
+use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,6 +45,8 @@ type Step = Result<Option<bool>, Fail>;
 impl Job {
     pub(super) fn transfer_all(&mut self, mv: bool, sources: Vec<PathBuf>, dest: PathBuf) -> Flow {
         let sources = self.vet(sources)?;
+        let typed = dest;
+        let dest = sys::absolute(&typed);
         let mut total = (0, 0);
         for source in &sources {
             self.scan(source, &mut total)?;
@@ -55,12 +57,22 @@ impl Job {
         if let ([source], true) = (sources.as_slice(), mv)
             && is_case_rename(source, &dest)
         {
+            let _released = watch::release_under(source);
             self.attempt(source, || fs::rename(source, &dest))?;
             return Ok(());
         }
 
         let into = fs::metadata(&dest).is_ok_and(|m| m.is_dir());
         let make = !into && sources.len() > 1;
+        if !into {
+            let file =
+                sources.len() == 1 && !fs::symlink_metadata(&sources[0]).is_ok_and(|m| m.is_dir());
+            while let Err(why) = sys::check_destination(&typed, file) {
+                if !self.error(&dest, why)? {
+                    return Ok(());
+                }
+            }
+        }
         if make {
             while fs::symlink_metadata(&dest).is_ok() {
                 if !self.error(&dest, "the destination is not a directory")? {
@@ -104,41 +116,61 @@ impl Job {
 
     fn step(&mut self, mv: bool, source: &Path, target: &mut PathBuf, renamed: &mut bool) -> Step {
         let meta = fs::symlink_metadata(source).at(source)?;
+        let kind = sys::kind(source, &meta).at(source)?;
         let existing = match fs::symlink_metadata(&target) {
-            Ok(m) => Some(m),
+            Ok(m) => Some((sys::kind(target, &m).at(target)?, m)),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(Fail::Io(target.clone(), e)),
         };
-        if meta.is_dir() {
+        let is_dir = kind == Kind::Dir;
+        if is_dir {
             if overlaps(source, target).at(source)? {
                 return Err(refuse(source, "cannot copy or move a directory into itself"));
             }
-        } else if existing.is_some() && same_file(source, target) {
+        } else if existing.is_some() && sys::same_file(source, target) {
             return Err(refuse(source, "source and target are the same file"));
         }
 
-        let mut overwrite = false;
-        if let Some(old) = &existing {
-            let merge = meta.is_dir() && old.is_dir();
-            let mismatch = meta.is_dir() != old.is_dir();
+        // Set when the user agreed to replace the target; true if read-only too.
+        let mut overwrite = None;
+        if let Some((old_kind, old)) = &existing {
+            let old_dir = *old_kind == Kind::Dir;
+            let merge = is_dir && old_dir;
+            let mismatch = is_dir != old_dir;
             // A name the user typed that is also taken is asked about again.
             if *renamed || !merge {
                 if mismatch && !*renamed {
-                    let why = if old.is_dir() {
+                    let why = if old_dir {
                         "cannot replace a directory with a file"
                     } else {
                         "cannot replace a file with a directory"
                     };
                     return Err(refuse(target, why));
                 }
-                match self.conflict(source, target)? {
+                let mine = self.wrote(target);
+                match self.conflict(source, target, mine)? {
                     Conflict::Overwrite if mismatch => {
                         return Err(refuse(
                             target,
                             "cannot overwrite a directory with a file, or the reverse",
                         ));
                     }
-                    Conflict::Overwrite => overwrite = !merge,
+                    Conflict::Overwrite if merge => {}
+                    Conflict::Overwrite if mine => {
+                        return Err(refuse(
+                            target,
+                            "two of the sources have this name; rename or skip one",
+                        ));
+                    }
+                    Conflict::Overwrite => {
+                        let force = sys::readonly(old);
+                        if force
+                            && !self.error(target, "the file is read-only; Retry overwrites it")?
+                        {
+                            return Ok(Some(false));
+                        }
+                        overwrite = Some(force);
+                    }
                     Conflict::Skip => {
                         self.skipped += 1;
                         return Ok(Some(false));
@@ -154,10 +186,10 @@ impl Job {
 
         let size = if meta.is_file() { meta.len() } else { 0 };
         self.begin(source, target, size);
-        if meta.is_dir() {
+        if is_dir {
             self.directory(mv, source, target, &meta, existing.is_none())
         } else {
-            self.leaf(mv, source, target, &meta, overwrite)
+            self.leaf(mv, source, target, (kind, &meta), overwrite)
         }
     }
 
@@ -172,8 +204,10 @@ impl Job {
         if mv && absent {
             let mut inside = (0, 0);
             self.scan(source, &mut inside)?;
+            let _released = watch::release_under(source);
             match sys::rename_noreplace(source, target) {
                 Ok(()) => {
+                    self.record(target);
                     self.progress.files_done += inside.0;
                     self.progress.bytes_done += inside.1;
                     return Ok(Some(true));
@@ -186,7 +220,7 @@ impl Job {
         // List before creating anything, so an unreadable directory leaves no trace.
         let entries = children(source).at(source)?;
         if absent {
-            match fs::DirBuilder::new().mode(0o700).create(target) {
+            match sys::create_dir(target) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
                 Err(e) => return Err(Fail::Io(target.to_path_buf(), e)),
@@ -197,54 +231,68 @@ impl Job {
             Ok::<_, Cancelled>(self.transfer(mv, child, target.join(name))? && complete)
         });
         // Last, because writing the contents needs write access and bumps mtime.
-        // Best effort: some filesystems have no permissions or times to set.
         if absent {
-            let _ = sys::set_mtime(target, meta);
-            let _ = fs::set_permissions(target, permissions_for(meta, target));
+            sys::apply_dir_meta(target, meta);
         }
         let mut complete = result?;
         if mv && complete {
-            complete = self.attempt(source, || fs::remove_dir(source))?.is_some();
+            let _released = watch::release_under(source);
+            complete = self.attempt(source, || sys::remove_dir(source))?.is_some();
         }
         Ok(Some(complete))
     }
 
-    /// Anything that is not a directory.
+    /// Anything that is not a directory to be descended into.
     fn leaf(
         &mut self,
         mv: bool,
         source: &Path,
         target: &Path,
-        meta: &Metadata,
-        overwrite: bool,
+        (kind, meta): (Kind, &Metadata),
+        overwrite: Option<bool>,
     ) -> Step {
         if mv {
             match publish(source, target, overwrite) {
                 Ok(()) => {
+                    self.record(target);
                     self.count(meta, meta.len());
                     return Ok(Some(true));
                 }
                 Err(e) if e.kind() == ErrorKind::CrossesDevices => {}
-                Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+                Err(e) if overwrite.is_none() && e.kind() == ErrorKind::AlreadyExists => {
+                    return Ok(None);
+                }
                 Err(e) => return Err(Fail::Io(source.to_path_buf(), e)),
             }
         }
+        let stamp = sys::stamp(source, meta);
         let before = self.progress.bytes_done;
-        let temp = if meta.is_symlink() {
-            copy_link(source, target, meta)?
-        } else if meta.is_file() {
-            self.copy_data(source, target)?
-        } else {
-            return Err(refuse(source, "special files (pipes, sockets, devices) are not copied"));
-        };
+        let temp = match kind {
+            Kind::Symlink => Temp::create(target, |temp| {
+                sys::copy_link(source, temp, meta).map_err(|e| match e.kind() {
+                    ErrorKind::AlreadyExists => CopyError::Exists,
+                    _ => CopyError::Target(e),
+                })
+            }),
+            Kind::File => self.copy_data(source, target, meta.len()),
+            _ => return Err(refuse(source, sys::SPECIAL_REFUSAL)),
+        }
+        .map_err(|e| match e {
+            CopyError::Source(e) => Fail::Io(source.to_path_buf(), e),
+            CopyError::Target(e) => Fail::Io(target.to_path_buf(), e),
+            CopyError::Exists | CopyError::Cancelled => Fail::Cancel,
+        })?;
+        // Not every system copy asks about cancelling as it goes.
+        self.check()?;
         match publish(&temp.path, target, overwrite) {
             Ok(()) => temp.keep(),
-            Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => {
+            Err(e) if overwrite.is_none() && e.kind() == ErrorKind::AlreadyExists => {
                 self.progress.bytes_done = before;
                 return Ok(None);
             }
             Err(e) => return Err(Fail::Io(target.to_path_buf(), e)),
         }
+        self.record(target);
         self.progress.files_done += 1;
         self.tick();
         if !mv {
@@ -252,14 +300,13 @@ impl Job {
         }
         // The new name must be on disk before the old one goes.
         if let Some(dir) = target.parent() {
-            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-            let _ = File::open(dir).and_then(|d| d.sync_all());
+            sys::sync_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir });
         }
         let removed = self.attempt(source, || {
-            if !unchanged(meta, &fs::symlink_metadata(source)?) {
+            if sys::stamp(source, &fs::symlink_metadata(source)?) != stamp {
                 return Err(io::Error::other("source changed while being moved; it was kept"));
             }
-            fs::remove_file(source)
+            sys::remove_file(source)
         })?;
         Ok(Some(removed.is_some()))
     }
@@ -273,88 +320,32 @@ impl Job {
     }
 
     /// Copy a regular file into a new temporary file beside `target`.
-    fn copy_data(&mut self, source: &Path, target: &Path) -> Result<Temp, Fail> {
-        // In case it was swapped for a symlink or a pipe since we looked.
-        let mut input = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(source)
-            .at(source)?;
-        let meta = input.metadata().at(source)?;
-        if !meta.is_file() {
-            return Err(refuse(source, "no longer a regular file"));
-        }
-        let (temp, mut output) = Temp::create(target, |path| {
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-        })
-        .at(target)?;
-        let mut buffer = vec![0; 256 * 1024];
+    fn copy_data(&mut self, source: &Path, target: &Path, size: u64) -> Result<Temp, CopyError> {
         let start = self.progress.bytes_done;
-        let mut written = 0;
-        let result = loop {
-            if let Err(c) = self.check() {
-                break Err(c.into());
-            }
-            let n = match input.read(&mut buffer) {
-                Ok(0) => break Ok(()),
-                Ok(n) => n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => break Err(Fail::Io(source.to_path_buf(), e)),
-            };
-            if let Err(e) = output.write_all(&buffer[..n]) {
-                break Err(Fail::Io(target.to_path_buf(), e));
-            }
-            written += n as u64;
-            self.progress.file_done = written;
-            self.progress.bytes_done = start + written;
-            self.tick();
-        };
-        let result = result.and_then(|()| {
-            let after = input.metadata().at(source)?;
-            if after.len() != written || after.modified().ok() != meta.modified().ok() {
-                return Err(refuse(source, "source changed while being copied"));
-            }
-            // Best effort: some filesystems have no permissions or times to set.
-            let _ = output.set_permissions(permissions_for(&meta, &temp.path));
-            if let Ok(time) = meta.modified() {
-                let _ = output.set_modified(time);
-            }
-            output.sync_all().at(target)
+        let result = Temp::create(target, |temp| {
+            sys::copy_file(source, temp, &mut |written| {
+                self.progress.file_done = written;
+                self.progress.bytes_done = start + written;
+                self.tick();
+                self.check().is_ok()
+            })
         });
-        if result.is_err() {
-            self.progress.bytes_done = start;
+        self.progress.bytes_done = start;
+        if result.is_ok() {
+            self.progress.file_done = size;
+            self.progress.bytes_done += size;
         }
-        result.map(|()| temp)
+        result
     }
 }
 
-/// The source's permission bits, minus set-id bits that would now mean
-/// somebody else's id.
-fn permissions_for(source: &Metadata, copy: &Path) -> Permissions {
-    let mut mode = source.mode() & 0o7777;
-    match fs::symlink_metadata(copy) {
-        Ok(new) => {
-            if new.uid() != source.uid() {
-                mode &= !0o4000;
-            }
-            if new.gid() != source.gid() && !new.is_dir() {
-                mode &= !0o2000;
-            }
-        }
-        Err(_) => mode &= 0o1777,
+/// `overwrite` is `None` to never replace; otherwise whether that may include a
+/// read-only file.
+fn publish(from: &Path, to: &Path, overwrite: Option<bool>) -> io::Result<()> {
+    match overwrite {
+        Some(force) => sys::replace(from, to, force),
+        None => sys::rename_noreplace(from, to),
     }
-    Permissions::from_mode(mode)
-}
-
-fn copy_link(source: &Path, target: &Path, meta: &Metadata) -> Result<Temp, Fail> {
-    let link = fs::read_link(source).at(source)?;
-    let (temp, ()) = Temp::create(target, |path| symlink(&link, path)).at(target)?;
-    let _ = sys::set_mtime(&temp.path, meta);
-    Ok(temp)
-}
-
-fn publish(from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
-    if overwrite { fs::rename(from, to) } else { sys::rename_noreplace(from, to) }
 }
 
 /// A temporary file, removed on drop unless it was renamed into place.
@@ -364,17 +355,19 @@ struct Temp {
 }
 
 impl Temp {
-    fn create<T>(
+    fn create(
         target: &Path,
-        mut make: impl FnMut(&Path) -> io::Result<T>,
-    ) -> io::Result<(Temp, T)> {
+        mut make: impl FnMut(&Path) -> Result<(), CopyError>,
+    ) -> Result<Temp, CopyError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = target.with_file_name(format!(".nfar-{}-{n}.tmp", std::process::id()));
-            match make(&path) {
-                Ok(made) => return Ok((Temp { path, keep: false }, made)),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            let temp = Temp { path, keep: false };
+            match make(&temp.path) {
+                Ok(()) => return Ok(temp),
+                // Someone else's file: leave it alone.
+                Err(CopyError::Exists) => temp.keep(),
                 Err(e) => return Err(e),
             }
         }
@@ -388,30 +381,14 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = fs::remove_file(&self.path);
+            sys::remove_temp(&self.path);
         }
     }
 }
 
-fn id(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
-fn unchanged(a: &Metadata, b: &Metadata) -> bool {
-    id(a) == id(b) && a.len() == b.len() && a.modified().ok() == b.modified().ok()
-}
-
-/// Whether two paths reach one file, directly, through symlinks or as hard links.
-fn same_file(a: &Path, b: &Path) -> bool {
-    let ids = |p: &Path| [fs::symlink_metadata(p), fs::metadata(p)].map(|m| m.ok().map(|m| id(&m)));
-    let b = ids(b);
-    ids(a).iter().flatten().any(|x| b.iter().flatten().any(|y| x == y))
-}
-
 /// Whether directory `source` and `target` contain one another.
 fn overlaps(source: &Path, target: &Path) -> io::Result<bool> {
-    let meta = fs::symlink_metadata(source)?;
-    if !meta.is_dir() {
+    if !fs::symlink_metadata(source)?.is_dir() {
         return Ok(false);
     }
     let source = source.canonicalize()?;
@@ -424,25 +401,19 @@ fn overlaps(source: &Path, target: &Path) -> io::Result<bool> {
         let a = if a.as_os_str().is_empty() { Path::new(".") } else { a };
         a.canonicalize().ok()
     });
-    let reaches = |path: &Path, wanted: (u64, u64)| {
-        path.ancestors().any(|a| fs::metadata(a).is_ok_and(|m| id(&m) == wanted))
+    let reaches = |path: &Path, wanted: Option<sys::FileId>| {
+        wanted.is_some() && path.ancestors().any(|a| sys::file_id(a) == wanted)
     };
-    if real.is_some_and(|r| r.starts_with(&source) || reaches(&r, id(&meta))) {
+    if real.is_some_and(|r| r.starts_with(&source) || reaches(&r, sys::file_id(&source))) {
         return Ok(true);
     }
-    Ok(fs::symlink_metadata(target).is_ok_and(|t| t.is_dir() && reaches(&source, id(&t))))
+    let target_dir = fs::symlink_metadata(target).is_ok_and(|t| t.is_dir());
+    Ok(target_dir && reaches(&source, sys::file_id(target)))
 }
 
 /// `a` and `b` are one directory entry that differs only in letter case.
 fn is_case_rename(a: &Path, b: &Path) -> bool {
     let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
     let fold = |s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase();
-    if x == y || fold(x) != fold(y) || a.parent() != b.parent() {
-        return false;
-    }
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        // Two hard links with such names are two entries, not one.
-        (Ok(m), Ok(n)) => id(&m) == id(&n) && (m.is_dir() || m.nlink() == 1),
-        _ => false,
-    }
+    x != y && fold(x) == fold(y) && sys::same_dir(a.parent(), b.parent()) && sys::is_one_entry(a, b)
 }

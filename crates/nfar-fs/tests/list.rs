@@ -2,14 +2,20 @@ use nfar_core::{FileEntry, FileKind, SortMode};
 use nfar_fs::{make_folder, matches_mask, read_dir, sort};
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+mod common;
+use common::symlink;
+
+#[cfg(unix)]
 fn find<'a>(list: &'a [FileEntry], name: &str) -> &'a FileEntry {
     list.iter().find(|e| e.name == name).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn listing() {
     let t = tempfile::tempdir().unwrap();
@@ -18,10 +24,10 @@ fn listing() {
     fs::write(d.join("file"), "12345").unwrap();
     fs::set_permissions(d.join("file"), fs::Permissions::from_mode(0o751)).unwrap();
     fs::write(d.join(".hidden"), "").unwrap();
-    symlink("dir", d.join("to_dir")).unwrap();
-    symlink("file", d.join("to_file")).unwrap();
-    symlink("nowhere", d.join("broken")).unwrap();
-    symlink("loop", d.join("loop")).unwrap();
+    symlink("dir", d.join("to_dir"));
+    symlink("file", d.join("to_file"));
+    symlink("nowhere", d.join("broken"));
+    symlink("loop", d.join("loop"));
     std::os::unix::net::UnixListener::bind(d.join("sock")).unwrap();
 
     let list = read_dir(d, false).unwrap();
@@ -134,8 +140,9 @@ fn make_folder_creates_parents_and_refuses_existing() {
     make_folder(&path).unwrap();
     assert!(path.is_dir());
     assert!(make_folder(&path).is_err());
-    symlink("nowhere", t.path().join("link")).unwrap();
-    assert!(make_folder(&t.path().join("link")).is_err());
+    if symlink("nowhere", t.path().join("link")) {
+        assert!(make_folder(&t.path().join("link")).is_err());
+    }
     fs::write(t.path().join("f"), "").unwrap();
     assert!(make_folder(&t.path().join("f/x")).is_err());
 }

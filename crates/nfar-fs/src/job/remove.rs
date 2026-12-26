@@ -1,4 +1,6 @@
 use super::{Flow, Job, Trasher};
+use crate::sys::{self, Kind};
+use crate::watch;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ impl Job {
         self.progress.files_total = paths.len() as u64;
         for path in paths {
             self.begin(&path, Path::new(""), 0);
+            let _released = watch::release_under(&path);
             if self.attempt(&path, || trasher(&path))?.is_some() {
                 self.progress.files_done += 1;
             }
@@ -31,12 +34,16 @@ impl Job {
 
     /// Delete `path` without ever following a symlink. False if anything stayed.
     fn wipe(&mut self, path: &Path) -> Flow<bool> {
-        let Some(meta) = self.attempt(path, || fs::symlink_metadata(path))? else {
+        let found = self.attempt(path, || {
+            let meta = fs::symlink_metadata(path)?;
+            Ok((sys::kind(path, &meta)?, meta))
+        })?;
+        let Some((kind, meta)) = found else {
             return Ok(false);
         };
         self.begin(path, Path::new(""), 0);
-        if !meta.is_dir() {
-            let removed = self.attempt(path, || fs::remove_file(path))?.is_some();
+        if kind != Kind::Dir {
+            let removed = self.attempt(path, || sys::remove_file(path))?.is_some();
             if removed {
                 self.progress.files_done += 1;
                 if meta.is_file() {
@@ -45,6 +52,7 @@ impl Job {
             }
             return Ok(removed);
         }
+        let _released = watch::release_under(path);
         let Some(children) = self.attempt(path, || children(path))? else {
             return Ok(false);
         };
@@ -52,7 +60,7 @@ impl Job {
         for child in children {
             empty &= self.wipe(&child)?;
         }
-        Ok(empty && self.attempt(path, || fs::remove_dir(path))?.is_some())
+        Ok(empty && self.attempt(path, || sys::remove_dir(path))?.is_some())
     }
 }
 

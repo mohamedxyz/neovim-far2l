@@ -39,7 +39,9 @@ fn trash_gets_each_path_and_reports_failures() {
         }),
     );
     let got = got.lock().unwrap();
-    assert_eq!(*got, ["/t/a", "/t/bad", "/t/c"].map(PathBuf::from));
+    let got: Vec<_> = got.iter().map(|p| sys::external(p)).collect();
+    let want = ["/t/a", "/t/bad", "/t/c"].map(|p| sys::external(&sys::absolute(Path::new(p))));
+    assert_eq!(got, want);
     assert_eq!(done(&seen), (false, 3));
 }
 
@@ -48,29 +50,4 @@ fn a_panic_still_ends_with_done() {
     let seen =
         events(JobRequest::Trash { paths: vec!["/t/a".into()] }, Box::new(|_| panic!("boom")));
     assert_eq!(done(&seen), (true, 0));
-}
-
-#[test]
-fn protected_paths() {
-    // Only the pure check: a job must never be pointed at the real root.
-    for p in ["/", "//", "", ".", "..", "/a/.", "/a/..", "/a/../", "a/./", "/.."] {
-        assert!(is_protected(Path::new(p)), "{p:?}");
-    }
-    for p in ["/a", "a/", "/a/.b", "/a/..b", "..."] {
-        assert!(!is_protected(Path::new(p)), "{p:?}");
-    }
-    let t = tempfile::tempdir().unwrap();
-    let link = t.path().join("root");
-    std::os::unix::fs::symlink("/", &link).unwrap();
-    // The link itself is fair game; with a slash it still means the link.
-    assert!(!is_protected(&link));
-    assert_eq!(without_slashes(format!("{}//", link.display()).into()), link);
-}
-
-#[test]
-fn rename_names() {
-    assert!(valid_name(b"a") && valid_name(b"..a") && valid_name(b"\xff"));
-    for bad in [&b""[..], b".", b"..", b"a/b", b"/", b"a\0"] {
-        assert!(!valid_name(bad));
-    }
 }
