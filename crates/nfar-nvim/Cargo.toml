@@ -1,0 +1,16 @@
+[package]
+name = "nfar-nvim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+rmpv.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

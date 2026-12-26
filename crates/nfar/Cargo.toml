@@ -1,0 +1,22 @@
+[package]
+name = "nfar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+nfar-fs.workspace = true
+nfar-ui.workspace = true
+nfar-nvim.workspace = true
+nfar-term.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+toml.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

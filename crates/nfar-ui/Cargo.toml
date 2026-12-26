@@ -1,0 +1,14 @@
+[package]
+name = "nfar-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+time.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
