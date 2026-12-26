@@ -314,10 +314,21 @@ impl App {
         }
         if self.visible == [false; 2] {
             let ctrl_o = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o');
-            return match &mut self.shell {
-                Some(shell) if !ctrl_o => shell.key(key),
+            match &mut self.shell {
+                // At an idle prompt the F-keys are Far's; a running program gets them all.
+                Some(shell)
+                    if !ctrl_o
+                        && (!matches!(key.code, KeyCode::F(_))
+                            || shell.is_busy()
+                            || self.command_started.is_some()) =>
+                {
+                    return shell.key(key);
+                }
                 _ => self.show_panels(),
-            };
+            }
+            if ctrl_o {
+                return;
+            }
         }
         self.panel_key(key);
     }

@@ -297,12 +297,26 @@ fn runs_commands_in_the_panel_folder() {
     app.send("echo made > made.txt\r");
     let made = app.path("left/made.txt");
     app.until("command output", || made.is_file());
-    app.wait("5Copy");
-    app.wait("made.txt");
+    app.wait("16 bytes in 3 files");
     app.send("cd ../right\r");
     app.until("right panel folder", || {
         app.text().lines().next().is_some_and(|l| l.matches("right").count() == 2)
     });
+    app.quit();
+}
+
+#[test]
+fn shell_takes_the_whole_screen() {
+    let mut app = App::start(&[]);
+    app.send("\x0f");
+    app.wait_gone("║");
+    app.send("echo $((6 * 7))tada\r");
+    app.wait("42tada");
+    app.send("\x0f");
+    app.wait("║");
+    app.send("\x0f");
+    app.wait_gone("║");
+    // F-keys still work at an idle prompt.
     app.quit();
 }
 
