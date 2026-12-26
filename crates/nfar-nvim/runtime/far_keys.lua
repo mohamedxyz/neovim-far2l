@@ -33,6 +33,13 @@ local function save()
   end
   if unnamed(0) then
     save_as()
+  elseif vim.api.nvim_buf_get_name(0):find('%c') then
+    -- A line break in the name splits the "written" message and makes nvim stop
+    -- at a hit-enter prompt. Other names are not silenced: that would also hide
+    -- the question about a file that changed on disk.
+    if run('silent confirm write') then
+      vim.api.nvim_echo({ { 'File saved' } }, false, {})
+    end
   else
     run('confirm write')
   end

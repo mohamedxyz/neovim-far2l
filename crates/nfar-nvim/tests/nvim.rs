@@ -364,6 +364,8 @@ fn odd_file_names() {
         e.typed("Amore\x1b");
         e.key(KeyCode::F(2));
         content(&path, "bodymore\n");
+        let grid = e.see("more");
+        assert!(!text(&grid).contains("Press ENTER"), "{name:?}:\n{}", text(&grid));
         // Nothing else may stay behind. nvim can keep a backup while it writes.
         let start = Instant::now();
         loop {
@@ -372,7 +374,7 @@ fn odd_file_names() {
             if names == [name.as_os_str()] {
                 break;
             }
-            assert!(start.elapsed() < DEADLINE, "{name:?} left {names:?}");
+            assert!(start.elapsed() < DEADLINE, "{name:?} left {names:?}:\n{}", text(&e.0.grid()));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
