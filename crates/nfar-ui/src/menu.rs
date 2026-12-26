@@ -13,7 +13,7 @@ const MENUS: usize = 5;
 const TITLES: [&str; MENUS] =
     [s::MENU_LEFT, s::MENU_FILES, s::MENU_COMMANDS, s::MENU_OPTIONS, s::MENU_RIGHT];
 
-fn side_menu(toggle: Command, shortcut: &'static str) -> Vec<Item> {
+fn side_menu(toggle: Command, shortcut: &'static str, drive: &'static str) -> Vec<Item> {
     use Command::{SetSort, SetView};
     let sort = |label, key, mode| Some((label, key, SetSort(mode)));
     vec![
@@ -29,13 +29,14 @@ fn side_menu(toggle: Command, shortcut: &'static str) -> Vec<Item> {
         None,
         Some((s::ITEM_REREAD, "Ctrl-R", Command::Reread)),
         Some((s::ITEM_PANEL_TOGGLE, shortcut, toggle)),
+        Some((s::ITEM_DRIVE, drive, Command::ChangeDrive)),
     ]
 }
 
 fn items(menu: usize) -> Vec<Item> {
     use Command as C;
     match menu {
-        0 => side_menu(C::ToggleLeft, "Ctrl-F1"),
+        0 => side_menu(C::ToggleLeft, "Ctrl-F1", "Alt-F1"),
         1 => vec![
             Some((s::ITEM_VIEW, "F3", C::View)),
             Some((s::ITEM_EDIT, "F4", C::Edit)),
@@ -65,7 +66,7 @@ fn items(menu: usize) -> Vec<Item> {
             Some((s::ITEM_HELP, "F1", C::Help)),
             Some((s::ITEM_QUIT, "F10", C::Quit)),
         ],
-        _ => side_menu(C::ToggleRight, "Ctrl-F2"),
+        _ => side_menu(C::ToggleRight, "Ctrl-F2", "Alt-F2"),
     }
 }
 

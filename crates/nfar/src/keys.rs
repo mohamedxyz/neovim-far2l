@@ -1,8 +1,30 @@
 //! Panel shortcuts.
 
-use nfar_core::{Command, KeyCode, KeyEvent, KeyModifiers, SortMode, ViewMode};
+use nfar_core::{Command, KeyCode, KeyEvent, KeyModifiers, Side, SortMode, ViewMode};
 
-pub fn command(key: KeyEvent) -> Option<Command> {
+/// The command for a key, and the panel it is aimed at if not the active one.
+pub fn command(key: KeyEvent) -> Option<(Command, Option<Side>)> {
+    match (key.modifiers, key.code) {
+        (KeyModifiers::ALT, KeyCode::F(1)) => Some((Command::ChangeDrive, Some(Side::Left))),
+        (KeyModifiers::ALT, KeyCode::F(2)) => Some((Command::ChangeDrive, Some(Side::Right))),
+        _ => simple(key).map(|command| (command, None)),
+    }
+}
+
+/// On Windows, AltGr arrives as Ctrl+Alt with the finished character. Make it
+/// plain text, or `@`, `\` and friends could not be typed on many keyboards.
+pub fn normalize(mut key: KeyEvent) -> KeyEvent {
+    let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if cfg!(windows)
+        && key.modifiers.contains(alt_gr)
+        && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric())
+    {
+        key.modifiers -= alt_gr;
+    }
+    key
+}
+
+fn simple(key: KeyEvent) -> Option<Command> {
     use Command::*;
     const NONE: KeyModifiers = KeyModifiers::NONE;
     const SHIFT: KeyModifiers = KeyModifiers::SHIFT;

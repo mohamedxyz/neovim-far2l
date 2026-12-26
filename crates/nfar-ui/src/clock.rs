@@ -10,7 +10,10 @@ static FIXED: OnceLock<i32> = OnceLock::new();
 /// Load the time zone. Call before starting threads.
 pub fn init_local_offset() {
     // SAFETY: `tzset` takes nothing and only touches libc's own time zone state.
-    unsafe { libc::tzset() }
+    #[cfg(unix)]
+    unsafe {
+        libc::tzset()
+    }
 }
 
 /// Use a fixed offset instead of the local time zone, for repeatable tests.
@@ -36,13 +39,21 @@ fn calendar(secs: i64) -> Option<libc::tm> {
     let secs = libc::time_t::try_from(secs).ok()?;
     let mut tm = MaybeUninit::<libc::tm>::uninit();
     // SAFETY: both pointers are valid for the call, and `tm` is only read when
-    // the call reports success by returning non-null.
+    // the call reports success.
     unsafe {
-        let done = match fixed {
+        #[cfg(unix)]
+        let done = !match fixed {
             Some(_) => libc::gmtime_r(&secs, tm.as_mut_ptr()),
             None => libc::localtime_r(&secs, tm.as_mut_ptr()),
-        };
-        (!done.is_null()).then(|| tm.assume_init())
+        }
+        .is_null();
+        // Same thing, other argument order; loads the time zone by itself.
+        #[cfg(windows)]
+        let done = match fixed {
+            Some(_) => libc::gmtime_s(tm.as_mut_ptr(), &secs),
+            None => libc::localtime_s(tm.as_mut_ptr(), &secs),
+        } == 0;
+        done.then(|| tm.assume_init())
     }
 }
 

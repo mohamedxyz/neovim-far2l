@@ -1,4 +1,6 @@
 //! Screens compared with `tests/golden`. Rewrite them with `UPDATE_GOLDEN=1`.
+// The stored screens have the Unix prompt.
+#![cfg(unix)]
 
 mod common;
 

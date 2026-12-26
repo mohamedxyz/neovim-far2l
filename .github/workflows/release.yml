@@ -12,8 +12,15 @@ jobs:
           # Static, so one file runs on any distribution.
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
           - { os: macos-latest, target: aarch64-apple-darwin, name: macos-apple-silicon }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No separate Visual C++ runtime to install.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag matches the version
@@ -22,6 +29,9 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update && sudo apt-get install -y neovim musl-tools
+          elif [ "$RUNNER_OS" = Windows ]; then
+            choco install neovim -y --no-progress
+            echo 'C:\tools\neovim\nvim-win64\bin' >> "$GITHUB_PATH"
           else
             brew install neovim
           fi
@@ -34,14 +44,17 @@ jobs:
           cargo build --release --locked -p nfar --target ${{ matrix.target }}
           dir="nfar-$GITHUB_REF_NAME-${{ matrix.name }}"
           mkdir "$dir"
-          cp "target/${{ matrix.target }}/release/nfar" README.md LICENSE "$dir"
-          python3 scripts/licenses.py ${{ matrix.target }} > "$dir/THIRD-PARTY.txt"
-          "$dir/nfar" --version
-          tar czf "$dir.tar.gz" "$dir"
+          exe=nfar; [ "$RUNNER_OS" != Windows ] || exe=nfar.exe
+          cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE "$dir"
+          "$(command -v python3 || command -v python)" scripts/licenses.py ${{ matrix.target }} > "$dir/THIRD-PARTY.txt"
+          "$dir/$exe" --version
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$dir.zip" "$dir"; else tar czf "$dir.tar.gz" "$dir"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: nfar-*.tar.gz
+          path: |
+            nfar-*.tar.gz
+            nfar-*.zip
           if-no-files-found: error
   publish:
     needs: build
@@ -57,14 +70,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum nfar-*.tar.gz > SHA256SUMS
+          sha256sum nfar-*.tar.gz nfar-*.zip > SHA256SUMS
           notes="docs/releases/$GITHUB_REF_NAME.md"
           title="nfar $GITHUB_REF_NAME"
           # The release already exists when the tag was made on the releases page.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" nfar-*.tar.gz nfar-*.zip SHA256SUMS --clobber
             gh release edit "$GITHUB_REF_NAME" --prerelease --title "$title" --notes-file "$notes"
           else
-            gh release create "$GITHUB_REF_NAME" nfar-*.tar.gz SHA256SUMS --verify-tag --prerelease \
+            gh release create "$GITHUB_REF_NAME" nfar-*.tar.gz nfar-*.zip SHA256SUMS --verify-tag --prerelease \
               --title "$title" --notes-file "$notes"
           fi

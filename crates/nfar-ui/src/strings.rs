@@ -16,7 +16,7 @@ pub fn totals(bytes: &str, files: usize) -> String {
 }
 
 pub const HISTORY_MARK: &str = "↑";
-pub const PROMPT_SUFFIX: &str = "$ ";
+pub const PROMPT_SUFFIX: &str = if cfg!(windows) { ">" } else { "$ " };
 
 // Keybar, F1 to F12.
 pub const KEYS_PLAIN: [&str; 12] = [
@@ -46,6 +46,7 @@ pub const ITEM_SORT_MODIFIED: &str = "Sort by mo&dified";
 pub const ITEM_SORT_SIZE: &str = "Sort by &size";
 pub const ITEM_UNSORTED: &str = "&Unsorted";
 pub const ITEM_REREAD: &str = "&Re-read";
+pub const ITEM_DRIVE: &str = "&Change drive";
 pub const ITEM_PANEL_TOGGLE: &str = "&Panel On/Off";
 pub const ITEM_VIEW: &str = "&View";
 pub const ITEM_EDIT: &str = "&Edit";

@@ -95,7 +95,7 @@ fn wrap(line: &str, width: usize) -> Vec<String> {
     if text::width(line) <= width {
         return vec![line.to_owned()];
     }
-    if line.starts_with(['/', '~']) {
+    if line.starts_with(['/', '~', '\\']) || line.get(1..3) == Some(":\\") {
         return vec![draw::shorten(line, width)];
     }
     let mut out = Vec::new();

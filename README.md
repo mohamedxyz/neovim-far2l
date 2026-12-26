@@ -2,7 +2,7 @@
 
 Two blue panels, a row of F-keys, and real Neovim behind `F4`.
 
-nfar is a file manager for Linux and macOS in the style of
+nfar is a file manager for Linux, Windows and macOS in the style of
 [far2l](https://github.com/elfmz/far2l), written in Rust. The editor and viewer
 are your own unmodified `nvim`, drawn inside the app.
 
@@ -18,8 +18,8 @@ are your own unmodified `nvim`, drawn inside the app.
 
 ## Install
 
-Needs Neovim 0.9.5 or newer. Ready-made builds for Linux and Apple silicon Macs
-are on the [releases page](https://github.com/mohamedxyz/neovim-far2l/releases).
+Needs Neovim 0.9.5 or newer. Ready-made builds for Linux, Windows and Apple
+silicon Macs are on the [releases page](https://github.com/mohamedxyz/neovim-far2l/releases).
 
 Or build it, with Rust 1.91 or newer:
 
@@ -48,6 +48,7 @@ The bundled config is still modal Neovim: `i` to type, `Esc` to stop. `F2` saves
 | `F8` / `Shift+F8` | Move to the trash / delete for good |
 | `F9` `F10` | Menu, quit |
 | `Tab`, `Ins` | Other panel, select |
+| `Alt+F1` `Alt+F2` | Change drive, left or right panel |
 | `+` `-` `*` | Select, unselect by mask; invert (empty command line only) |
 | `Ctrl+O` | Panels off: a full shell |
 | `Ctrl+U` `Ctrl+R` `Ctrl+H` | Swap panels, reread, hidden files |
@@ -58,11 +59,13 @@ Some terminals keep `F1`, `F10` or `F11` for themselves, and many can't send
 `Ctrl+1`. Everything except the shell is also in the `F9` menu.
 
 Type a command and press Enter to run it in the panel's folder. The panels come
-back when it finishes; `Ctrl+O` shows the output.
+back when it finishes; `Ctrl+O` shows the output. It runs in your `$SHELL`, or in
+PowerShell on Windows.
 
 ## Settings
 
-`~/.config/nfar/config.toml`, all optional:
+`~/.config/nfar/config.toml`, or `%APPDATA%\nfar\config.toml` on Windows, all
+optional:
 
 ```toml
 show_hidden = true

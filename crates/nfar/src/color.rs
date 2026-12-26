@@ -11,6 +11,10 @@ pub enum Depth {
 
 impl Depth {
     pub fn detect() -> Self {
+        // Windows 10 and later consoles do truecolor but set neither variable.
+        if cfg!(windows) && std::env::var_os("TERM").is_none() {
+            return Depth::True;
+        }
         let var = |name| std::env::var(name).unwrap_or_default();
         Self::from_env(&var("COLORTERM"), &var("TERM"))
     }

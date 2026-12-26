@@ -33,9 +33,9 @@ fn main() -> Result<()> {
         if enhanced {
             let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
         }
+        let _ = execute!(stdout(), DisableBracketedPaste);
         let _ = execute!(
             stdout(),
-            DisableBracketedPaste,
             DisableMouseCapture,
             crossterm::cursor::SetCursorStyle::DefaultUserShape
         );
@@ -49,7 +49,9 @@ fn main() -> Result<()> {
             default_hook(info);
         }
     }));
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(stdout(), EnableMouseCapture)?;
+    // Old Windows consoles refuse this one, and work fine without it.
+    let _ = execute!(stdout(), EnableBracketedPaste);
     if enhanced {
         execute!(
             stdout(),

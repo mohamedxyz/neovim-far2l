@@ -62,6 +62,7 @@ enum Overlay {
     Dialog(Box<Dialog>, Ask),
     Menu(TopMenu),
     UserMenu(ListMenu),
+    Drives(ListMenu, Side, Vec<PathBuf>),
 }
 
 /// What a dialog or menu made of a key or mouse event.
@@ -183,7 +184,9 @@ impl App {
 
     fn handle(&mut self, event: AppEvent) {
         match event {
-            AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                self.key(keys::normalize(key))
+            }
             AppEvent::Input(Event::Mouse(mouse)) => self.mouse(mouse),
             AppEvent::Input(Event::Paste(text)) => self.paste(&text),
             AppEvent::Input(Event::Resize(width, height)) => self.resize(Size { width, height }),
@@ -248,7 +251,7 @@ impl App {
                     menu.draw(area, buf);
                     cursor = None;
                 }
-                (Some(Overlay::UserMenu(menu)), _) => {
+                (Some(Overlay::UserMenu(menu) | Overlay::Drives(menu, ..)), _) => {
                     menu.draw(area, buf);
                     cursor = None;
                 }
@@ -334,8 +337,8 @@ impl App {
     }
 
     fn panel_key(&mut self, key: KeyEvent) {
-        if let Some(command) = keys::command(key) {
-            return self.command(command, None);
+        if let Some((command, side)) = keys::command(key) {
+            return self.command(command, side);
         }
         let empty = self.command_line.text().is_empty();
         let rows = self.rows(self.active);
@@ -377,7 +380,7 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.key(key)),
             Overlay::Menu(menu) => Outcome::Menu(menu.key(key)),
-            Overlay::UserMenu(menu) => Outcome::List(menu.key(key)),
+            Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => Outcome::List(menu.key(key)),
         });
     }
 
@@ -386,7 +389,9 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.mouse(area, mouse)),
             Overlay::Menu(menu) => Outcome::Menu(menu.mouse(area, mouse)),
-            Overlay::UserMenu(menu) => Outcome::List(menu.mouse(area, mouse)),
+            Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => {
+                Outcome::List(menu.mouse(area, mouse))
+            }
         });
     }
 
@@ -405,6 +410,11 @@ impl App {
             }
             (Outcome::Dialog(_), Overlay::Dialog(_, ask)) => self.answer(ask, None),
             (Outcome::Menu(MenuResult::Chosen(command, side)), _) => self.command(command, side),
+            (Outcome::List(ListResult::Chosen(index)), Overlay::Drives(_, side, drives)) => {
+                if let Some(drive) = drives.into_iter().nth(index) {
+                    self.go(side, drive);
+                }
+            }
             (Outcome::List(ListResult::Chosen(index)), _) => self.run_menu_item(index),
             _ => {}
         }
@@ -558,7 +568,12 @@ impl App {
                     }
                 }
             }
-            Command::GoRoot => self.go(side, "/".into()),
+            Command::ChangeDrive => self.choose_drive(side),
+            Command::GoRoot => {
+                // On Windows, the root of the current drive or share.
+                let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
+                self.go(side, root.unwrap_or_default());
+            }
             Command::GoHome => {
                 if let Some(home) = home() {
                     self.go(side, home);
@@ -605,7 +620,7 @@ impl App {
                 }
                 // The text is a lossy rendering; keep the exact path if untouched.
                 let dest = if text == shown { dest } else { self.resolve(&text) };
-                if text.ends_with('/')
+                if text.ends_with(std::path::is_separator)
                     && !dest.is_dir()
                     && let Err(e) = nfar_fs::make_folder(&dest)
                 {
@@ -688,8 +703,8 @@ impl App {
         }
         let dest = self.panels[self.active.other().index()].dir.clone();
         let mut shown = display_name(dest.as_os_str());
-        if !shown.ends_with('/') {
-            shown.push('/');
+        if !shown.ends_with(std::path::is_separator) {
+            shown.push(std::path::MAIN_SEPARATOR);
         }
         let (title, verb) =
             if moving { ("Rename/Move", "Rename or move") } else { ("Copy", "Copy") };
@@ -805,6 +820,9 @@ impl App {
     }
 
     fn resolve(&self, text: &str) -> PathBuf {
+        if let Some(root) = drive_root(text) {
+            return root;
+        }
         normalize(&self.panel().dir.join(expand_home(text)))
     }
 
@@ -886,9 +904,9 @@ impl App {
         } else if entry.is_dir {
             self.go(self.active, path);
         } else if entry.is_executable() {
-            match self.quoted(&PathBuf::from("./").join(&entry.name)) {
+            match nfar_term::launch_line(&entry.name) {
                 Some(line) => self.run_line(&line),
-                None => self.error("Cannot run", "The file name is not valid UTF-8."),
+                None => self.error("Cannot run", "This file name cannot be typed."),
             }
         } else {
             self.open_current(false);
@@ -1071,6 +1089,14 @@ impl App {
         }
     }
 
+    fn choose_drive(&mut self, side: Side) {
+        let drives = nfar_fs::drives();
+        // A leading `&` in a list item marks its hotkey: here, the drive letter.
+        let titles: Vec<String> =
+            drives.iter().map(|d| format!("&{}", display_name(d.as_os_str()))).collect();
+        self.overlay = Some(Overlay::Drives(ListMenu::new("Drive", &titles), side, drives));
+    }
+
     // ---- user menu ----
 
     fn user_menu(&mut self) {
@@ -1126,9 +1152,18 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     out + rest
 }
 
+/// `D:` alone means the root of that drive on Windows.
+fn drive_root(text: &str) -> Option<PathBuf> {
+    let drive = matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    (cfg!(windows) && drive).then(|| format!("{text}\\").into())
+}
+
 /// The argument of a plain `cd`, which moves the panel instead of the shell.
 /// Anything the shell would have to interpret is left to the shell.
 fn cd_target(line: &str) -> Option<&str> {
+    if drive_root(line).is_some() {
+        return Some(line);
+    }
     let rest = line.strip_prefix("cd")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
@@ -1136,12 +1171,21 @@ fn cd_target(line: &str) -> Option<&str> {
     let rest = rest.trim();
     for quote in ['"', '\''] {
         if let Some(inner) = rest.strip_prefix(quote).and_then(|r| r.strip_suffix(quote)) {
-            let special: &[char] = if quote == '"' { &['"', '$', '`', '\\'] } else { &['\''] };
+            let special = |c| match quote {
+                '"' => "\"$`".contains(c) || is_escape(c),
+                _ => c == '\'',
+            };
             return (!inner.contains(special)).then_some(inner);
         }
     }
-    let shell_syntax = |c: char| c.is_whitespace() || "&|;<>()$`\\\"'*?[]{}#!".contains(c);
+    let shell_syntax =
+        |c: char| c.is_whitespace() || "&|;<>()$`\"'*?[]{}#!".contains(c) || is_escape(c);
     (rest != "-" && !rest.contains(shell_syntax)).then_some(rest)
+}
+
+/// A backslash is an escape in Unix shells and a plain separator on Windows.
+fn is_escape(c: char) -> bool {
+    c == '\\' && !cfg!(windows)
 }
 
 fn describe(paths: &[PathBuf]) -> String {
@@ -1175,6 +1219,7 @@ const HELP: &str = "\
 F3 view, F4 edit, Shift+F4 edit a new file
 F5 copy, F6 rename or move, F7 make a folder
 F8 to the trash, Shift+F8 delete for good
+Alt+F1 Alt+F2 change drive, left and right
 Tab other panel, Ins select, + - * select by mask
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
@@ -1203,6 +1248,8 @@ mod tests {
         {
             assert_eq!(cd_target(line), None, "{line}");
         }
+        assert_eq!(cd_target(r"cd a\b"), cfg!(windows).then_some(r"a\b"));
+        assert_eq!(cd_target("D:"), cfg!(windows).then_some("D:"));
     }
 
     #[test]

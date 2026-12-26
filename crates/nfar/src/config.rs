@@ -13,9 +13,12 @@ Options:
       --nvim-config <WHAT>  bundled (default), user, or a path to an init file
       --nvim <PROGRAM>      Neovim to run (default: nvim)
       --far-keys            Far's F2/F7/F10 in the editor with your own config too
-      --config <FILE>       Settings file (default: ~/.config/nfar/config.toml)
+      --config <FILE>       Settings file (default: see below)
   -h, --help
   -V, --version
+
+Settings are read from ~/.config/nfar/config.toml, or on Windows from
+%APPDATA%\\nfar\\config.toml.
 ";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -120,11 +123,7 @@ fn parse_nvim_config(choice: Option<&OsStr>, cwd: &Path) -> Result<NvimConfig> {
 }
 
 fn read_file(explicit: Option<&Path>) -> Result<File> {
-    let default = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".config")))
-        .map(|d| d.join("nfar/config.toml"));
+    let default = config_dir().map(|d| d.join("nfar").join("config.toml"));
     let Some(path) = explicit.or(default.as_deref()) else { return Ok(File::default()) };
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -137,6 +136,12 @@ fn read_file(explicit: Option<&Path>) -> Result<File> {
     }
 }
 
+fn config_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("XDG_CONFIG_HOME")
+        .or_else(|| if cfg!(windows) { var("APPDATA") } else { home().map(|h| h.join(".config")) })
+}
+
 pub fn home() -> Option<PathBuf> {
     std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
 }
@@ -144,7 +149,9 @@ pub fn home() -> Option<PathBuf> {
 pub fn expand_home(text: &str) -> PathBuf {
     match (text.strip_prefix('~'), home()) {
         (Some(""), Some(home)) => home,
-        (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
+        (Some(rest), Some(home)) if rest.starts_with(std::path::is_separator) => {
+            home.join(&rest[1..])
+        }
         _ => text.into(),
     }
 }
@@ -191,5 +198,7 @@ mod tests {
     fn normalizing() {
         assert_eq!(normalize(Path::new("/a/./b/../c/")), Path::new("/a/c"));
         assert_eq!(normalize(Path::new("/../..")), Path::new("/"));
+        #[cfg(windows)]
+        assert_eq!(normalize(Path::new(r"C:\a\..\..\b/c")), Path::new(r"C:\b\c"));
     }
 }

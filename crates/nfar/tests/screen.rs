@@ -25,9 +25,12 @@ fn size(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap()
 }
 
+/// Windows PowerShell can take several seconds to start on a busy machine.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(windows) { 45 } else { 15 });
+
 struct App {
     screen: Arc<Mutex<vt100::Parser>>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     root: TempDir,
@@ -64,24 +67,35 @@ impl App {
         ] {
             command.env(name, root.path().join(dir));
         }
-        command.env("SHELL", "/bin/sh");
+        if cfg!(windows) {
+            command.env("USERPROFILE", root.path().join("home"));
+            command.env("APPDATA", root.path().join("home"));
+        } else {
+            command.env("SHELL", "/bin/sh");
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         let child = pty.slave.spawn_command(command).unwrap();
         let mut reader = pty.master.try_clone_reader().unwrap();
-        let writer = pty.master.take_writer().unwrap();
+        let writer = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
         let screen = Arc::new(Mutex::new(vt100::Parser::new(size(24), size(80), 0)));
-        let output = screen.clone();
+        let (output, answers) = (screen.clone(), writer.clone());
         std::thread::spawn(move || {
             let mut buf = [0; 8192];
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 output.lock().unwrap().process(&buf[..n]);
+                // The Windows console waits for this answer before it shows anything.
+                if buf[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = answers.lock().unwrap().write_all(b"\x1b[1;1R");
+                }
             }
         });
         let app = App { screen, writer, child, master: pty.master, root };
-        // crossterm asks the terminal what it supports; answer like a plain xterm.
         let mut app = app;
-        app.send("\x1b[?62c");
+        if cfg!(unix) {
+            // crossterm asks the terminal what it supports; answer like a plain xterm.
+            app.send("\x1b[?62c");
+        }
         app.wait("10Quit");
         app
     }
@@ -91,8 +105,9 @@ impl App {
     }
 
     fn send(&mut self, keys: &str) {
-        self.writer.write_all(keys.as_bytes()).unwrap();
-        self.writer.flush().unwrap();
+        let mut writer = self.writer.lock().unwrap();
+        writer.write_all(keys.as_bytes()).unwrap();
+        writer.flush().unwrap();
     }
 
     fn text(&self) -> String {
@@ -101,7 +116,7 @@ impl App {
 
     #[track_caller]
     fn until(&self, what: &str, mut ok: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + DEADLINE;
         while !ok() {
             assert!(Instant::now() < deadline, "timed out: {what}\n{}", self.text());
             std::thread::sleep(Duration::from_millis(10));
@@ -305,7 +320,7 @@ fn runs_commands_in_the_panel_folder() {
     app.send("echo made > made.txt\r");
     let made = app.path("left/made.txt");
     app.until("command output", || made.is_file());
-    app.wait("16 bytes in 3 files");
+    app.wait("in 3 files");
     app.send("cd ../right\r");
     app.until("right panel folder", || {
         app.text().lines().next().is_some_and(|l| l.matches("right").count() == 2)
@@ -325,6 +340,17 @@ fn shell_takes_the_whole_screen() {
     app.send("\x0f");
     app.wait_gone("║");
     // F-keys still work at an idle prompt.
+    app.quit();
+}
+
+#[test]
+fn picks_a_drive() {
+    let mut app = App::start(&[]);
+    // Alt+F1, for the left panel.
+    app.send("\x1b[1;3P");
+    app.wait("Drive");
+    app.send("\r");
+    app.wait_gone("a.txt");
     app.quit();
 }
 

@@ -18,7 +18,7 @@ inside the app's own frame.
 
 ### Not in v1
 
-far2l plugin compatibility, Windows, remote filesystems (NetRocks), macros,
+far2l plugin compatibility, remote filesystems (NetRocks), macros,
 the Colorer engine (Neovim already does syntax).
 
 ## 2. Decisions

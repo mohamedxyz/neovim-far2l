@@ -1,4 +1,6 @@
 //! Alone in its own process because it changes `TZ`.
+// Uses the Unix `TZ` variable.
+#![cfg(unix)]
 
 use std::time::{Duration, UNIX_EPOCH};
 
