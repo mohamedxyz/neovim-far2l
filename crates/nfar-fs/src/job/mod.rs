@@ -8,10 +8,10 @@ mod transfer;
 use nfar_core::{
     ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress, text::display_name,
 };
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::sys::{self, Kind};
 
 /// A running job. Dropping the handle does not stop the job.
 #[derive(Debug)]
@@ -67,6 +69,7 @@ fn start_with(request: JobRequest, events: Sender<JobEvent>, trasher: Trasher) -
         skip_all: false,
         ignore_errors: false,
         skipped: 0,
+        written: HashSet::new(),
     };
     let spawned = thread::Builder::new()
         .name("nfar-job".into())
@@ -96,6 +99,8 @@ struct Job {
     skip_all: bool,
     ignore_errors: bool,
     skipped: u64,
+    /// Lowercased targets this job wrote, where names ignore case.
+    written: HashSet<String>,
 }
 
 enum Conflict {
@@ -142,8 +147,8 @@ impl Job {
 
     /// Point the progress report at a new item.
     fn begin(&mut self, current: &Path, target: &Path, size: u64) {
-        current.clone_into(&mut self.progress.current);
-        target.clone_into(&mut self.progress.target);
+        self.progress.current = sys::external(current);
+        self.progress.target = sys::external(target);
         self.progress.file_done = 0;
         self.progress.file_total = size;
         self.tick();
@@ -170,7 +175,8 @@ impl Job {
     fn error(&mut self, path: &Path, message: impl ToString) -> Flow<bool> {
         self.check()?;
         if !self.ignore_errors {
-            let (id, path, message) = (self.id, path.to_path_buf(), message.to_string());
+            let message = sys::clean_message(message.to_string());
+            let (id, path) = (self.id, sys::external(path));
             match self.ask(|reply| JobEvent::Error { id, path, message, reply })? {
                 ErrorReply::Retry => return Ok(true),
                 ErrorReply::Skip => {}
@@ -201,28 +207,30 @@ impl Job {
         }
     }
 
-    fn conflict(&mut self, source: &Path, target: &Path) -> Flow<Conflict> {
+    /// `mine` means the existing target was written by this very job, so an
+    /// earlier "overwrite all" does not cover it.
+    fn conflict(&mut self, source: &Path, target: &Path, mine: bool) -> Flow<Conflict> {
         loop {
-            if self.overwrite_all {
-                return Ok(Conflict::Overwrite);
-            }
             if self.skip_all {
                 return Ok(Conflict::Skip);
             }
-            let (id, source, target) = (self.id, source.to_path_buf(), target.to_path_buf());
+            if self.overwrite_all && !mine {
+                return Ok(Conflict::Overwrite);
+            }
+            let (id, source, target) = (self.id, sys::external(source), sys::external(target));
             return Ok(
                 match self.ask(|reply| JobEvent::Conflict { id, source, target, reply })? {
                     ConflictReply::Overwrite => Conflict::Overwrite,
                     ConflictReply::OverwriteAll => {
                         self.overwrite_all = true;
-                        continue;
+                        Conflict::Overwrite
                     }
                     ConflictReply::Skip => Conflict::Skip,
                     ConflictReply::SkipAll => {
                         self.skip_all = true;
-                        continue;
+                        Conflict::Skip
                     }
-                    ConflictReply::Rename(name) if valid_name(name.as_bytes()) => {
+                    ConflictReply::Rename(name) if sys::valid_name(name.as_encoded_bytes()) => {
                         Conflict::Rename(name)
                     }
                     ConflictReply::Rename(_) => continue,
@@ -232,15 +240,29 @@ impl Job {
         }
     }
 
-    /// Strip trailing slashes and drop the paths no job may act on.
+    fn record(&mut self, target: &Path) {
+        if sys::CASE_COLLISION_GUARD {
+            self.written.insert(target.to_string_lossy().to_lowercase());
+        }
+    }
+
+    /// Whether this job wrote `target`, or a directory it is in.
+    fn wrote(&self, target: &Path) -> bool {
+        !self.written.is_empty()
+            && target
+                .ancestors()
+                .any(|a| self.written.contains(&a.to_string_lossy().to_lowercase()))
+    }
+
+    /// Normalise paths and drop the paths no job may act on.
     fn vet(&mut self, paths: Vec<PathBuf>) -> Flow<Vec<PathBuf>> {
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
-            if is_protected(&path) {
+            if sys::is_protected(&path) {
                 let message = format!("refusing to act on \"{}\"", display_name(path.as_os_str()));
                 while self.error(&path, &message)? {}
             } else {
-                out.push(without_slashes(path));
+                out.push(sys::source_path(path));
             }
         }
         Ok(out)
@@ -250,7 +272,7 @@ impl Job {
     fn scan(&self, path: &Path, total: &mut (u64, u64)) -> Flow {
         self.check()?;
         let Ok(meta) = fs::symlink_metadata(path) else { return Ok(()) };
-        if meta.is_dir() {
+        if sys::kind(path, &meta).is_ok_and(|k| k == Kind::Dir) {
             for entry in fs::read_dir(path).into_iter().flatten().flatten() {
                 self.scan(&entry.path(), total)?;
             }
@@ -262,32 +284,4 @@ impl Job {
         }
         Ok(())
     }
-}
-
-/// A leaf name that stays in its directory.
-fn valid_name(name: &[u8]) -> bool {
-    !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/') && !name.contains(&0)
-}
-
-/// A trailing slash would make a symlink to a directory be followed.
-fn without_slashes(path: PathBuf) -> PathBuf {
-    let mut bytes = path.into_os_string().into_vec();
-    while bytes.len() > 1 && bytes.ends_with(b"/") {
-        bytes.pop();
-    }
-    OsString::from_vec(bytes).into()
-}
-
-/// The root, the empty path, and anything ending in `.` or `..`.
-fn is_protected(path: &Path) -> bool {
-    let mut bytes = path.as_os_str().as_bytes();
-    while let Some(rest) = bytes.strip_suffix(b"/") {
-        bytes = rest;
-    }
-    if bytes.is_empty() || matches!(bytes.rsplit(|&b| b == b'/').next(), Some(b"." | b"..")) {
-        return true;
-    }
-    let path = without_slashes(path.to_path_buf());
-    fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-        && path.canonicalize().is_ok_and(|p| p.parent().is_none())
 }
