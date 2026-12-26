@@ -7,11 +7,11 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -40,15 +40,18 @@ fn system_directory() -> PathBuf {
     }
 }
 
-/// portable-pty loads `conpty.dll` by bare name if there is one; take the
-/// current directory out of the search so a planted one is not it.
+/// Set what the shell is about to inherit or load.
 pub fn prepare() {
-    static ONCE: Once = Once::new();
     let empty = [0u16];
-    // SAFETY: a terminated, empty string.
-    ONCE.call_once(|| unsafe {
+    // SAFETY: a terminated, empty string; no handler, only a flag.
+    unsafe {
+        // portable-pty loads `conpty.dll` by bare name if there is one; take the
+        // current directory out of the search so a planted one is not it.
         SetDllDirectoryW(empty.as_ptr());
-    });
+        // Whoever started us may have had us ignore Ctrl+C, as Git Bash does.
+        // Children inherit that, and then nothing could stop a command.
+        SetConsoleCtrlHandler(None, 0);
+    }
 }
 
 /// Returns the token the prompt will announce itself with.
