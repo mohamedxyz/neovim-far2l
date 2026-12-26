@@ -1,57 +1,30 @@
 //! Directory listing, sorting, masks, and background file jobs.
 
-use anyhow::Result;
-use nfar_core::{FileEntry, JobEvent, JobId, JobRequest, SortMode};
-use std::ffi::OsStr;
+mod job;
+mod list;
+mod mask;
+mod sort;
+mod sys;
+mod watch;
+
+use anyhow::{Context, Result, bail};
+use std::fs;
 use std::path::Path;
-use std::sync::mpsc::Sender;
 
-/// List `dir`, with `..` first unless it is the root. Unsorted.
-pub fn read_dir(_dir: &Path, _show_hidden: bool) -> Result<Vec<FileEntry>> {
-    todo!()
-}
-
-/// `..` first, then directories, then files. `reverse` flips within each group.
-pub fn sort(_entries: &mut [FileEntry], _mode: SortMode, _reverse: bool) {
-    todo!()
-}
-
-/// Far-style mask list: `*.rs,*.toml|test*` (after `|` come exclusions).
-pub fn matches_mask(_name: &OsStr, _mask: &str) -> bool {
-    todo!()
-}
+pub use job::{JobHandle, start};
+pub use list::read_dir;
+pub use mask::matches_mask;
+pub use sort::sort;
+pub use watch::Watcher;
 
 /// Create `path` and any missing parents. An existing path is an error.
-pub fn make_folder(_path: &Path) -> Result<()> {
-    todo!()
-}
-
-/// A running job. Dropping the handle does not stop the job.
-#[derive(Debug)]
-pub struct JobHandle {
-    pub id: JobId,
-}
-
-impl JobHandle {
-    pub fn cancel(&self) {
-        todo!()
+pub fn make_folder(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok() {
+        bail!("{} already exists", path.display());
     }
-}
-
-/// Start a job on its own thread.
-pub fn start(_request: JobRequest, _events: Sender<JobEvent>) -> JobHandle {
-    todo!()
-}
-
-/// Watches the panels' directories and calls back, debounced, when one changes.
-pub struct Watcher {}
-
-impl Watcher {
-    pub fn new(_on_change: impl Fn(&Path) + Send + 'static) -> Result<Self> {
-        todo!()
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    /// Replace the watched set. Directories that cannot be watched are ignored.
-    pub fn watch(&mut self, _dirs: &[&Path]) {
-        todo!()
-    }
+    fs::create_dir(path).with_context(|| format!("cannot create {}", path.display()))
 }
