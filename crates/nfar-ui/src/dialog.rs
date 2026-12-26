@@ -1,9 +1,43 @@
-use nfar_core::{KeyEvent, Progress};
-use ratatui::{buffer::Buffer, layout::Rect};
+use crate::{InputLine, draw, strings, theme};
+use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Progress, text};
+use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use std::path::Path;
+
+/// Width of the box for dialogs that hold an input line or progress bars.
+const WIDE: usize = 70;
+/// Far's blank border in the dialog colour around the box.
+const MARGIN: (u16, u16) = (3, 1);
 
 /// A modal dialog. Centred, with Far's shadow, box and buttons.
 #[derive(Debug, Clone)]
-pub struct Dialog {}
+pub struct Dialog {
+    title: String,
+    body: Body,
+    buttons: Vec<String>,
+    warning: bool,
+    focus: Focus,
+}
+
+#[derive(Debug, Clone)]
+enum Body {
+    Message(Vec<String>),
+    Input {
+        prompt: String,
+        line: InputLine,
+        /// The prefilled value is selected: typing replaces it.
+        selected: bool,
+    },
+    Progress {
+        verb: String,
+        progress: Progress,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Input,
+    Button(usize),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogResult {
@@ -15,33 +49,378 @@ pub enum DialogResult {
     Cancelled,
 }
 
+/// One row of a dialog's body.
+enum Row<'a> {
+    Text { text: String, center: bool },
+    Input(&'a InputLine, bool),
+}
+
+struct Palette {
+    base: Style,
+    hotkey: Style,
+    current: Style,
+    current_hotkey: Style,
+}
+
+/// Word wrap to `width`. Paths, and words that cannot fit, are cut in the middle.
+fn wrap(line: &str, width: usize) -> Vec<String> {
+    if text::width(line) <= width {
+        return vec![line.to_owned()];
+    }
+    if line.starts_with(['/', '~']) {
+        return vec![draw::shorten(line, width)];
+    }
+    let mut out = Vec::new();
+    let mut row = String::new();
+    for word in line.split_whitespace() {
+        if !row.is_empty() && text::width(&row) + 1 + text::width(word) > width {
+            out.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(&draw::shorten(word, width));
+    }
+    out.push(row);
+    out
+}
+
+fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 { 0 } else { (u128::from(done.min(total)) * 100 / u128::from(total)) as u64 }
+}
+
+fn bar(done: u64, total: u64, width: usize) -> String {
+    let p = percent(done, total);
+    let cells = width.saturating_sub(5);
+    let full = cells * p as usize / 100;
+    format!("{}{} {p:>3}%", "█".repeat(full), "░".repeat(cells - full))
+}
+
+fn progress_rows(verb: &str, p: &Progress, width: usize) -> Vec<Row<'static>> {
+    let path = |p: &Path| draw::shorten(&text::display_name(p.as_os_str()), width);
+    let (done, total) = (draw::grouped(p.bytes_done), draw::grouped(p.bytes_total));
+    [
+        verb.to_owned(),
+        path(&p.current),
+        strings::PROGRESS_TO.to_owned(),
+        path(&p.target),
+        bar(p.file_done, p.file_total, width),
+        strings::progress_total(&done, &total),
+        bar(p.bytes_done, p.bytes_total, width),
+        strings::progress_files(p.files_done, p.files_total),
+    ]
+    .into_iter()
+    .map(|text| Row::Text { text, center: false })
+    .collect()
+}
+
+fn button_text(label: &str, default: bool) -> String {
+    if default { format!("{{ {label} }}") } else { format!("[ {label} ]") }
+}
+
+fn button_width(label: &str) -> usize {
+    text::width(&draw::mnemonic(label).0) + 4
+}
+
 impl Dialog {
+    fn new(title: &str, body: Body, buttons: &[&str], warning: bool) -> Self {
+        let focus = match body {
+            Body::Input { .. } => Focus::Input,
+            _ => Focus::Button(0),
+        };
+        Dialog {
+            title: title.to_owned(),
+            body,
+            buttons: buttons.iter().map(|b| (*b).to_owned()).collect(),
+            warning,
+            focus,
+        }
+    }
+
     /// Text plus buttons. `warning` picks the red theme.
     /// A `&` in a button label marks its hotkey, as in `"&Overwrite"`.
-    pub fn message(_title: &str, _lines: &[String], _buttons: &[&str], _warning: bool) -> Self {
-        todo!()
+    pub fn message(title: &str, lines: &[String], buttons: &[&str], warning: bool) -> Self {
+        Self::new(title, Body::Message(lines.to_vec()), buttons, warning)
     }
+
     /// A prompt, an input line pre-filled with `value`, and buttons. Enter in the
     /// input presses button 0.
-    pub fn input(_title: &str, _prompt: &str, _value: &str, _buttons: &[&str]) -> Self {
-        todo!()
+    pub fn input(title: &str, prompt: &str, value: &str, buttons: &[&str]) -> Self {
+        let body = Body::Input {
+            prompt: prompt.to_owned(),
+            line: InputLine::new(value),
+            selected: !value.is_empty(),
+        };
+        Self::new(title, body, buttons, false)
     }
+
     /// Copy/move/delete progress with file and total bars, and a Cancel button.
-    pub fn progress(_title: &str, _verb: &str, _progress: &Progress) -> Self {
-        todo!()
+    pub fn progress(title: &str, verb: &str, progress: &Progress) -> Self {
+        let body = Body::Progress { verb: verb.to_owned(), progress: progress.clone() };
+        Self::new(title, body, &[strings::BUTTON_CANCEL], false)
     }
+
     /// Update a progress dialog in place.
-    pub fn set_progress(&mut self, _progress: &Progress) {
-        todo!()
+    pub fn set_progress(&mut self, new: &Progress) {
+        if let Body::Progress { progress, .. } = &mut self.body {
+            progress.clone_from(new);
+        }
     }
-    pub fn key(&mut self, _key: KeyEvent) -> DialogResult {
-        todo!()
+
+    fn press(&self, button: usize) -> DialogResult {
+        let value = match &self.body {
+            Body::Input { line, .. } => line.text().to_owned(),
+            _ => String::new(),
+        };
+        DialogResult::Button(button, value)
     }
-    pub fn paste(&mut self, _text: &str) {
-        todo!()
+
+    fn move_focus(&mut self, forward: bool) {
+        let input = usize::from(matches!(self.body, Body::Input { .. }));
+        let n = self.buttons.len() + input;
+        if n == 0 {
+            return;
+        }
+        let at = match self.focus {
+            Focus::Input => 0,
+            Focus::Button(i) => i + input,
+        };
+        let next = (at + if forward { 1 } else { n - 1 }) % n;
+        self.focus = if next < input { Focus::Input } else { Focus::Button(next - input) };
     }
+
+    pub fn key(&mut self, key: KeyEvent) -> DialogResult {
+        if key.kind == KeyEventKind::Release {
+            return DialogResult::Open;
+        }
+        let in_input = self.focus == Focus::Input;
+        match key.code {
+            KeyCode::Esc => return DialogResult::Cancelled,
+            KeyCode::Enter => {
+                return match self.focus {
+                    Focus::Button(i) => self.press(i),
+                    Focus::Input => self.press(0),
+                };
+            }
+            KeyCode::Tab => self.move_focus(!key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::BackTab | KeyCode::Up => self.move_focus(false),
+            KeyCode::Down => self.move_focus(true),
+            KeyCode::Left if !in_input => self.move_focus(false),
+            KeyCode::Right if !in_input => self.move_focus(true),
+            KeyCode::Char(' ') if !in_input => {
+                if let Focus::Button(i) = self.focus {
+                    return self.press(i);
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let has_input = matches!(self.body, Body::Input { .. });
+                if key.modifiers.contains(KeyModifiers::ALT) || !has_input {
+                    let hit = self
+                        .buttons
+                        .iter()
+                        .position(|b| draw::hotkey_of(b).is_some_and(|h| draw::same_letter(h, c)));
+                    if let Some(i) = hit {
+                        return self.press(i);
+                    }
+                } else if in_input {
+                    self.edit(key);
+                }
+            }
+            _ if in_input => self.edit(key),
+            _ => {}
+        }
+        DialogResult::Open
+    }
+
+    fn edit(&mut self, key: KeyEvent) {
+        let Body::Input { line, selected, .. } = &mut self.body else {
+            return;
+        };
+        if !line.clone().key(key) {
+            return;
+        }
+        if std::mem::take(selected) {
+            match key.code {
+                KeyCode::Char(c) if c != 'y' || !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    line.clear();
+                }
+                KeyCode::Backspace | KeyCode::Delete => return line.clear(),
+                _ => {}
+            }
+        }
+        line.key(key);
+    }
+
+    pub fn paste(&mut self, pasted: &str) {
+        if let Body::Input { line, selected, .. } = &mut self.body {
+            if std::mem::take(selected) {
+                line.clear();
+            }
+            line.insert(pasted);
+            self.focus = Focus::Input;
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        if self.warning {
+            Palette {
+                base: theme::WARN,
+                hotkey: theme::WARN_HOTKEY,
+                current: theme::WARN_BUTTON_CURRENT,
+                current_hotkey: theme::WARN_BUTTON_CURRENT,
+            }
+        } else {
+            Palette {
+                base: theme::DIALOG,
+                hotkey: theme::DIALOG_HOTKEY,
+                current: theme::DIALOG_BUTTON_CURRENT,
+                current_hotkey: theme::DIALOG_BUTTON_CURRENT_HOTKEY,
+            }
+        }
+    }
+
+    /// Width of the box, borders included, before clipping to the screen.
+    fn wanted_width(&self) -> usize {
+        let buttons: usize = self.buttons.iter().map(|b| button_width(b) + 1).sum();
+        let inner = buttons.saturating_sub(1).max(text::width(&self.title) + 2);
+        match &self.body {
+            Body::Message(lines) => {
+                let inner = lines.iter().map(|l| text::width(l)).fold(inner, usize::max);
+                (inner + 4).min(WIDE + 20)
+            }
+            _ => (inner + 4).max(WIDE),
+        }
+    }
+
+    /// Buttons split into rows that fit `width` columns.
+    fn button_rows(&self, width: usize) -> Vec<Vec<usize>> {
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut used = 0;
+        for (i, b) in self.buttons.iter().enumerate() {
+            let w = button_width(b);
+            match rows.last_mut() {
+                Some(row) if used + 1 + w <= width => {
+                    row.push(i);
+                    used += 1 + w;
+                }
+                _ => {
+                    rows.push(vec![i]);
+                    used = w;
+                }
+            }
+        }
+        rows
+    }
+
+    /// Body rows cut down to `max`, never dropping the input line.
+    fn body_rows(&self, width: usize, max: usize) -> Vec<Row<'_>> {
+        let texts = |lines: &[String], center| -> Vec<Row<'_>> {
+            lines
+                .iter()
+                .flat_map(|l| wrap(l, width))
+                .map(|text| Row::Text { text, center })
+                .collect()
+        };
+        let mut rows = match &self.body {
+            Body::Message(lines) => texts(lines, true),
+            Body::Input { prompt, line, selected } => {
+                let mut rows = texts(std::slice::from_ref(prompt), false);
+                rows.truncate(max.saturating_sub(1));
+                rows.push(Row::Input(line, *selected));
+                rows
+            }
+            Body::Progress { verb, progress } => progress_rows(verb, progress, width),
+        };
+        rows.truncate(max);
+        rows
+    }
+
     /// Draw over `area` and return the text cursor position, if any.
-    pub fn draw(&self, _area: Rect, _buf: &mut Buffer) -> Option<(u16, u16)> {
-        todo!()
+    pub fn draw(&self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let area = area.intersection(buf.area);
+        let mx = if area.width >= 24 { MARGIN.0 } else { 0 };
+        let my = if area.height >= 9 { MARGIN.1 } else { 0 };
+        let width = self.wanted_width().min(usize::from(area.width - 2 * mx)) as u16;
+        if width < 2 || area.height < 2 {
+            return None;
+        }
+        let room = usize::from(area.height - 2 * my - 2);
+        // One column of padding inside each border, when there is space for it.
+        let pad = u16::from(width >= 6);
+        let text_width = usize::from(width - 2 - 2 * pad);
+        let mut buttons = self.button_rows(text_width);
+        buttons.truncate(room);
+        let spare = usize::from(room > buttons.len() + 1);
+        let body = self.body_rows(text_width, room - buttons.len() - spare);
+        let divider = if body.is_empty() { 0 } else { spare };
+        let height = (body.len() + divider + buttons.len() + 2) as u16;
+
+        let (outer_width, outer_height) = (width + 2 * mx, height + 2 * my);
+        let outer = Rect::new(
+            area.x + (area.width - outer_width) / 2,
+            area.y + area.height.saturating_sub(outer_height) / 2,
+            outer_width,
+            outer_height,
+        )
+        .intersection(area);
+        let p = self.palette();
+        draw::shadow(buf, outer);
+        draw::clear(buf, outer, p.base);
+        let rect = Rect::new(outer.x + mx, outer.y + my, width, height);
+        draw::frame(buf, rect, p.base);
+        let inner = usize::from(width - 2);
+        if inner > 2 && !self.title.is_empty() {
+            let title = format!(" {} ", draw::shorten(&self.title, inner - 2));
+            draw::centered(buf, rect.x + 1, rect.y, inner, &title, p.base);
+        }
+
+        let x = rect.x + 1 + pad;
+        let mut y = rect.y + 1;
+        let mut cursor = None;
+        for row in &body {
+            match row {
+                Row::Text { text, center: true } => {
+                    draw::centered(buf, x, y, text_width, text, p.base);
+                }
+                Row::Text { text, .. } => {
+                    draw::put(buf, x, y, text, text_width, p.base);
+                }
+                Row::Input(line, selected) => {
+                    let field = Rect::new(x, y, text_width as u16, 1);
+                    let at = line.draw(field, buf, theme::DIALOG_INPUT);
+                    if *selected {
+                        // Show what typing will replace.
+                        let used = text::width(line.text()).min(text_width) as u16;
+                        let marked = Rect { width: used, ..field };
+                        buf.set_style(marked.intersection(buf.area), theme::MENU_CURRENT);
+                    }
+                    if self.focus == Focus::Input {
+                        cursor = at;
+                    }
+                }
+            }
+            y += 1;
+        }
+        if divider == 1 {
+            draw::divider(buf, rect, y, p.base);
+            y += 1;
+        }
+        for row in buttons {
+            let total: usize = row.iter().map(|&i| button_width(&self.buttons[i]) + 1).sum();
+            let mut bx = x + (text_width.saturating_sub(total - 1) / 2) as u16;
+            for i in row {
+                let (style, hot) = if self.focus == Focus::Button(i) {
+                    (p.current, p.current_hotkey)
+                } else {
+                    (p.base, p.hotkey)
+                };
+                let label = button_text(&self.buttons[i], i == 0);
+                let left = text_width.saturating_sub(usize::from(bx - x));
+                let used = draw::label(buf, bx, y, &label, left, style, hot);
+                bx += used as u16 + 1;
+            }
+            y += 1;
+        }
+        cursor
     }
 }

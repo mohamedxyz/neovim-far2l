@@ -90,3 +90,8 @@ pub const KEYBAR_NUMBER: Style = style(Far::LightGrey, Far::Black);
 pub const KEYBAR_LABEL: Style = style(Far::Black, Far::Cyan);
 pub const COMMAND_LINE: Style = style(Far::LightGrey, Far::Black);
 pub const CLOCK: Style = style(Far::Black, Far::Cyan);
+/// Far's file highlighting, on the panel background.
+pub const PANEL_DIR: Style = style(Far::White, Far::Blue);
+pub const PANEL_EXEC: Style = style(Far::LightGreen, Far::Blue);
+pub const PANEL_HIDDEN: Style = style(Far::Cyan, Far::Blue);
+pub const SHADOW: Style = style(Far::DarkGrey, Far::Black);

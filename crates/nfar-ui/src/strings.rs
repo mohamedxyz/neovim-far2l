@@ -1,1 +1,78 @@
 //! All user-visible text that belongs to the UI.
+//! A `&` marks the hotkey letter that follows it.
+
+pub const COL_NAME: &str = "Name";
+pub const COL_SIZE: &str = "Size";
+pub const COL_DATE: &str = "Date";
+pub const COL_TIME: &str = "Time";
+
+pub const SIZE_UP: &str = "  Up  ";
+pub const SIZE_FOLDER: &str = "Folder";
+pub const SIZE_SYMLINK: &str = "Symlink";
+
+pub fn totals(bytes: &str, files: usize) -> String {
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("{bytes} bytes in {files} {noun}")
+}
+
+pub const PROMPT_SUFFIX: &str = "$ ";
+
+// Keybar, F1 to F12.
+pub const KEYS_PLAIN: [&str; 12] = [
+    "Help", "UserMn", "View", "Edit", "Copy", "RenMov", "MkFold", "Delete", "Menu", "Quit", "", "",
+];
+pub const KEYS_SHIFT: [&str; 12] = ["", "", "", "New", "", "", "", "Wipe", "", "", "", ""];
+pub const KEYS_CTRL: [&str; 12] =
+    ["Left", "Right", "Name", "Extens", "Modifn", "Size", "Unsort", "", "", "", "", ""];
+pub const KEYS_ALT: [&str; 12] = [""; 12];
+pub const KEYS_EDIT: [&str; 12] = ["", "Save", "", "", "", "", "Search", "", "", "Quit", "", ""];
+pub const KEYS_VIEW: [&str; 12] = ["", "", "Quit", "", "", "", "Search", "", "", "Quit", "", ""];
+
+// Top menu.
+pub const MENU_LEFT: &str = "&Left";
+pub const MENU_FILES: &str = "&Files";
+pub const MENU_COMMANDS: &str = "&Commands";
+pub const MENU_OPTIONS: &str = "&Options";
+pub const MENU_RIGHT: &str = "&Right";
+
+pub const ITEM_BRIEF: &str = "&Brief";
+pub const ITEM_MEDIUM: &str = "&Medium";
+pub const ITEM_FULL: &str = "&Full";
+pub const ITEM_SORT_NAME: &str = "Sort by &name";
+pub const ITEM_SORT_EXTENSION: &str = "Sort by e&xtension";
+pub const ITEM_SORT_MODIFIED: &str = "Sort by mo&dified";
+pub const ITEM_SORT_SIZE: &str = "Sort by &size";
+pub const ITEM_UNSORTED: &str = "&Unsorted";
+pub const ITEM_REREAD: &str = "&Re-read";
+pub const ITEM_PANEL_TOGGLE: &str = "&Panel On/Off";
+pub const ITEM_VIEW: &str = "&View";
+pub const ITEM_EDIT: &str = "&Edit";
+pub const ITEM_COPY: &str = "&Copy";
+pub const ITEM_MOVE: &str = "&Rename or move";
+pub const ITEM_MKDIR: &str = "&Make folder";
+pub const ITEM_DELETE: &str = "&Delete";
+pub const ITEM_WIPE: &str = "&Wipe";
+pub const ITEM_SELECT: &str = "&Select group";
+pub const ITEM_UNSELECT: &str = "U&nselect group";
+pub const ITEM_INVERT: &str = "&Invert selection";
+pub const ITEM_USER_MENU: &str = "&User menu";
+pub const ITEM_SWAP: &str = "&Swap panels";
+pub const ITEM_PANELS: &str = "&Panels On/Off";
+pub const ITEM_SYNC: &str = "Sync &other panel";
+pub const ITEM_HOME: &str = "Go &home";
+pub const ITEM_ROOT: &str = "Go to &root";
+pub const ITEM_HIDDEN: &str = "Show &hidden files";
+pub const ITEM_HELP: &str = "H&elp";
+pub const ITEM_QUIT: &str = "&Quit";
+
+// Dialogs.
+pub const BUTTON_CANCEL: &str = "Cancel";
+pub const PROGRESS_TO: &str = "to";
+
+pub fn progress_total(done: &str, total: &str) -> String {
+    format!("Total: {done} of {total} bytes")
+}
+
+pub fn progress_files(done: u64, total: u64) -> String {
+    format!("Files: {done} of {total}")
+}
