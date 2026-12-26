@@ -1,0 +1,1170 @@
+use crate::color::Depth;
+use crate::config::{Config, expand_home, home, normalize};
+use crate::keys;
+use anyhow::{Context, Result};
+use crossterm::{
+    cursor::SetCursorStyle,
+    event::{
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    execute,
+};
+use nfar_core::{
+    CellGrid, Command, ConflictReply, CursorShape, ErrorReply, JobEvent, JobKind, JobRequest,
+    PanelState, Progress, Side, text::display_name,
+};
+use nfar_fs::{JobHandle, Watcher};
+use nfar_nvim::{Nvim, NvimConfig, Status};
+use nfar_term::Shell;
+use nfar_ui::{
+    Dialog, DialogResult, InputLine, ListMenu, ListResult, MenuResult, ScreenView, TopMenu,
+    draw_grid, draw_screen, keybar, panel, screen::panel_areas,
+};
+use ratatui::{
+    DefaultTerminal,
+    layout::{Position, Rect, Size},
+};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+/// Files above this size ask before opening in Neovim.
+const BIG_FILE: u64 = 64 << 20;
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+enum AppEvent {
+    Input(Event),
+    InputClosed,
+    Job(JobEvent),
+    Changed(PathBuf),
+    /// Neovim or the shell has something new to show.
+    Wake,
+}
+
+/// What to do with the answer to the open dialog.
+enum Ask {
+    Info,
+    Quit,
+    MakeFolder,
+    EditNew,
+    Transfer { sources: Vec<PathBuf>, dest: PathBuf, shown: String, moving: bool },
+    Delete { paths: Vec<PathBuf>, wipe: bool },
+    Conflict { target: PathBuf, reply: Sender<ConflictReply> },
+    ConflictName { reply: Sender<ConflictReply> },
+    JobError { reply: Sender<ErrorReply> },
+    Group { select: bool },
+    BigFile { path: PathBuf, view: bool },
+}
+
+enum Overlay {
+    Dialog(Dialog, Ask),
+    Menu(TopMenu),
+    UserMenu(ListMenu),
+}
+
+struct Job {
+    handle: JobHandle,
+    dialog: Dialog,
+}
+
+struct Editor {
+    nvim: Nvim,
+    file: Option<PathBuf>,
+    keybar: Option<bool>,
+}
+
+pub struct App {
+    config: Config,
+    size: Size,
+    depth: Depth,
+    panels: [PanelState; 2],
+    visible: [bool; 2],
+    active: Side,
+    command_line: InputLine,
+    history: Vec<String>,
+    history_pos: usize,
+    overlay: Option<Overlay>,
+    job: Option<Job>,
+    editor: Option<Editor>,
+    shell: Option<Shell>,
+    /// Set while a command started from the command line is running.
+    command_started: Option<Instant>,
+    last_click: Option<(Instant, Side, usize)>,
+    cursor_shape: CursorShape,
+    watcher: Option<Watcher>,
+    events: Sender<AppEvent>,
+    inbox: Receiver<AppEvent>,
+    quit: bool,
+}
+
+impl App {
+    pub fn new(config: Config, size: Size) -> Result<Self> {
+        let (events, inbox) = mpsc::channel();
+        let tx = events.clone();
+        std::thread::Builder::new().name("input".into()).spawn(move || {
+            while let Ok(event) = crossterm::event::read() {
+                if tx.send(AppEvent::Input(event)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(AppEvent::InputClosed);
+        })?;
+        let tx = events.clone();
+        // Panels still work without change notifications; Ctrl+R rereads.
+        let watcher = Watcher::new(move |dir| {
+            let _ = tx.send(AppEvent::Changed(dir.to_owned()));
+        })
+        .ok();
+        let new_panel = |dir: &PathBuf| PanelState {
+            dir: dir.clone(),
+            show_hidden: config.show_hidden,
+            ..Default::default()
+        };
+        let panels = [new_panel(&config.dirs[0]), new_panel(&config.dirs[1])];
+        let mut app = App {
+            size,
+            depth: Depth::detect(),
+            panels,
+            visible: [true; 2],
+            active: Side::Left,
+            command_line: InputLine::default(),
+            history: Vec::new(),
+            history_pos: 0,
+            overlay: None,
+            job: None,
+            editor: None,
+            shell: None,
+            command_started: None,
+            last_click: None,
+            cursor_shape: CursorShape::Bar,
+            watcher,
+            events,
+            inbox,
+            quit: false,
+            config,
+        };
+        app.reread(Side::Left);
+        app.reread(Side::Right);
+        app.rewatch();
+        Ok(app)
+    }
+
+    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        while !self.quit {
+            self.poll_children();
+            self.draw(terminal)?;
+            // Tick for the clock, and faster while waiting for a command to end.
+            let wait = if self.command_started.is_some() { 50 } else { 1000 };
+            match self.inbox.recv_timeout(Duration::from_millis(wait)) {
+                Ok(event) => self.handle(event),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // Take what has piled up before drawing, but never starve the screen.
+            let deadline = Instant::now() + Duration::from_millis(15);
+            while !self.quit && Instant::now() < deadline {
+                match self.inbox.try_recv() {
+                    Ok(event) => self.handle(event),
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            AppEvent::Input(Event::Mouse(mouse)) => self.mouse(mouse),
+            AppEvent::Input(Event::Paste(text)) => self.paste(&text),
+            AppEvent::Input(Event::Resize(width, height)) => self.resize(Size { width, height }),
+            AppEvent::Input(_) | AppEvent::Wake => {}
+            AppEvent::InputClosed => self.quit = true,
+            AppEvent::Job(event) => self.job_event(event),
+            AppEvent::Changed(dir) => {
+                if self.job.is_none() {
+                    for side in [Side::Left, Side::Right] {
+                        if self.panels[side.index()].dir == dir {
+                            self.reread(side);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let clock = nfar_ui::clock();
+        let mut shape = CursorShape::Bar;
+        terminal.draw(|frame| {
+            let area = frame.area();
+            let buf = frame.buffer_mut();
+            let mut cursor;
+            if let Some(editor) = &self.editor {
+                let grid = editor.nvim.grid();
+                shape = grid.cursor_shape;
+                let mut body = area;
+                if let Some(view_only) = editor.keybar {
+                    body.height = body.height.saturating_sub(1);
+                    let bar = Rect { y: area.y + body.height, height: area.height.min(1), ..area };
+                    keybar::draw_editor(bar, buf, view_only);
+                }
+                cursor = draw_grid(body, buf, &grid);
+            } else {
+                let grid: Option<CellGrid> = (self.visible != [true; 2])
+                    .then(|| self.shell.as_ref().map(Shell::grid))
+                    .flatten();
+                cursor = draw_screen(
+                    area,
+                    buf,
+                    &ScreenView {
+                        panels: [&self.panels[0], &self.panels[1]],
+                        visible: self.visible,
+                        active: self.active,
+                        command_line: &self.command_line,
+                        shell: grid.as_ref(),
+                        modifiers: KeyModifiers::NONE,
+                        clock: &clock,
+                    },
+                );
+            }
+            match (&self.overlay, &self.job) {
+                (Some(Overlay::Dialog(dialog, _)), _) => {
+                    cursor = dialog.draw(area, buf);
+                    shape = CursorShape::Bar;
+                }
+                (Some(Overlay::Menu(menu)), _) => {
+                    menu.draw(area, buf);
+                    cursor = None;
+                }
+                (Some(Overlay::UserMenu(menu)), _) => {
+                    menu.draw(area, buf);
+                    cursor = None;
+                }
+                (None, Some(job)) => cursor = job.dialog.draw(area, buf),
+                (None, None) => {}
+            }
+            self.depth.apply(buf);
+            if let Some((x, y)) = cursor {
+                frame.set_cursor_position(Position { x, y });
+            }
+        })?;
+        if shape != self.cursor_shape {
+            self.cursor_shape = shape;
+            let style = match shape {
+                CursorShape::Block => SetCursorStyle::SteadyBlock,
+                CursorShape::Bar => SetCursorStyle::SteadyBar,
+                CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+            };
+            execute!(std::io::stdout(), style)?;
+        }
+        Ok(())
+    }
+
+    fn area(&self) -> Rect {
+        Rect::new(0, 0, self.size.width, self.size.height)
+    }
+
+    /// Size of the Neovim and shell areas: everything above the keybar.
+    fn body_size(&self) -> (u16, u16) {
+        (self.size.width.max(1), self.size.height.saturating_sub(1).max(1))
+    }
+
+    fn resize(&mut self, size: Size) {
+        self.size = size;
+        let (width, height) = self.body_size();
+        if let Some(editor) = &mut self.editor {
+            let height = if editor.keybar.is_some() { height } else { size.height.max(1) };
+            editor.nvim.resize(width, height);
+        }
+        if let Some(shell) = &mut self.shell {
+            shell.resize(width, height);
+        }
+        for side in [Side::Left, Side::Right] {
+            let rows = self.rows(side);
+            self.panels[side.index()].scroll_into_view(rows);
+        }
+    }
+
+    // ---- input ----
+
+    fn key(&mut self, key: KeyEvent) {
+        if self.overlay.is_some() {
+            return self.overlay_key(key);
+        }
+        if let Some(job) = &mut self.job {
+            if !matches!(job.dialog.key(key), DialogResult::Open) {
+                job.handle.cancel();
+            }
+            return;
+        }
+        if let Some(editor) = &mut self.editor {
+            return editor.nvim.key(key);
+        }
+        if self.visible == [false; 2] {
+            let ctrl_o = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o');
+            return match &mut self.shell {
+                Some(shell) if !ctrl_o => shell.key(key),
+                _ => self.show_panels(),
+            };
+        }
+        self.panel_key(key);
+    }
+
+    fn panel_key(&mut self, key: KeyEvent) {
+        if let Some(command) = keys::command(key) {
+            return self.command(command, None);
+        }
+        let empty = self.command_line.text().is_empty();
+        let rows = self.rows(self.active);
+        let page = (rows * self.panel().view.columns()).max(1) as isize;
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let mut step = |delta| self.panels[self.active.index()].move_cursor(delta, rows);
+        match key.code {
+            KeyCode::Up if plain => step(-1),
+            KeyCode::Down if plain => step(1),
+            KeyCode::PageUp if plain => step(-page),
+            KeyCode::PageDown if plain => step(page),
+            KeyCode::Left if plain && empty => step(-(rows.max(1) as isize)),
+            KeyCode::Right if plain && empty => step(rows.max(1) as isize),
+            KeyCode::Home if plain && empty => step(isize::MIN),
+            KeyCode::End if plain && empty => step(isize::MAX),
+            KeyCode::Insert if plain => self.toggle_and_step(1),
+            KeyCode::Down if shift => self.toggle_and_step(1),
+            KeyCode::Up if shift => self.toggle_and_step(-1),
+            KeyCode::Char('+') if empty => self.command(Command::SelectGroup, None),
+            KeyCode::Char('-') if empty && plain => self.command(Command::UnselectGroup, None),
+            KeyCode::Char('*') if empty => self.command(Command::InvertSelection, None),
+            KeyCode::PageUp if ctrl => self.go_parent(),
+            KeyCode::PageDown if ctrl => self.enter(),
+            KeyCode::Enter if plain && empty => self.enter(),
+            KeyCode::Enter if plain => self.run_command_line(),
+            KeyCode::Enter => self.insert_name(),
+            KeyCode::Esc => self.command_line.clear(),
+            KeyCode::Char('e') if ctrl => self.recall(-1),
+            KeyCode::Char('x') if ctrl => self.recall(1),
+            _ => {
+                self.command_line.key(key);
+            }
+        }
+    }
+
+    fn overlay_key(&mut self, key: KeyEvent) {
+        let Some(mut overlay) = self.overlay.take() else { return };
+        match &mut overlay {
+            Overlay::Dialog(dialog, _) => match dialog.key(key) {
+                DialogResult::Open => self.overlay = Some(overlay),
+                result => {
+                    let Overlay::Dialog(_, ask) = overlay else { unreachable!() };
+                    let answer = match result {
+                        DialogResult::Button(index, text) => Some((index, text)),
+                        _ => None,
+                    };
+                    self.answer(ask, answer);
+                }
+            },
+            Overlay::Menu(menu) => match menu.key(key) {
+                MenuResult::Open => self.overlay = Some(overlay),
+                MenuResult::Chosen(command, side) => self.command(command, side),
+                MenuResult::Closed => {}
+            },
+            Overlay::UserMenu(menu) => match menu.key(key) {
+                ListResult::Open => self.overlay = Some(overlay),
+                ListResult::Chosen(index) => self.run_menu_item(index),
+                ListResult::Closed => {}
+            },
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        match &mut self.overlay {
+            Some(Overlay::Dialog(dialog, _)) => dialog.paste(text),
+            Some(_) => {}
+            None if self.job.is_some() => {}
+            None => {
+                if let Some(editor) = &mut self.editor {
+                    editor.nvim.paste(text);
+                } else if self.visible == [false; 2] {
+                    if let Some(shell) = &mut self.shell {
+                        shell.paste(text);
+                    }
+                } else {
+                    self.command_line.insert(text);
+                }
+            }
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        if self.overlay.is_some() || self.job.is_some() {
+            return;
+        }
+        let (_, body) = self.body_size();
+        if let Some(editor) = &mut self.editor {
+            if editor.keybar.is_none() || mouse.row < body {
+                editor.nvim.mouse(mouse);
+            }
+            return;
+        }
+        let areas = panel_areas(self.area());
+        let at = Position { x: mouse.column, y: mouse.row };
+        let Some(side) = [Side::Left, Side::Right]
+            .into_iter()
+            .find(|s| self.visible[s.index()] && areas[s.index()].contains(at))
+        else {
+            return;
+        };
+        let rows = self.rows(side);
+        let state = &mut self.panels[side.index()];
+        let hit = panel::hit(areas[side.index()], state, at.x, at.y);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => state.move_cursor(-3, rows),
+            MouseEventKind::ScrollDown => state.move_cursor(3, rows),
+            MouseEventKind::Down(button) => {
+                self.active = side;
+                let Some(index) = hit else { return };
+                state.cursor = index;
+                if button == MouseButton::Right {
+                    return state.toggle_current();
+                }
+                let now = Instant::now();
+                let double = self
+                    .last_click
+                    .is_some_and(|(t, s, i)| s == side && i == index && now - t < DOUBLE_CLICK);
+                self.last_click = (!double).then_some((now, side, index));
+                if double {
+                    self.enter();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- commands ----
+
+    fn command(&mut self, command: Command, side: Option<Side>) {
+        let side = side.unwrap_or(self.active);
+        let index = side.index();
+        match command {
+            Command::Help => self.info("Help", HELP.lines().map(Into::into).collect()),
+            Command::UserMenu => self.user_menu(),
+            Command::View => self.open_current(true),
+            Command::Edit => self.open_current(false),
+            Command::EditNew => self
+                .ask(Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]), Ask::EditNew),
+            Command::Copy => self.ask_transfer(false),
+            Command::Move => self.ask_transfer(true),
+            Command::MakeFolder => self.ask(
+                Dialog::input("Make folder", "Create the folder", "", &["OK", "Cancel"]),
+                Ask::MakeFolder,
+            ),
+            Command::Delete => self.ask_delete(false),
+            Command::Wipe => self.ask_delete(true),
+            Command::TopMenu => {
+                let menu = TopMenu::with_panels(self.active, [&self.panels[0], &self.panels[1]]);
+                self.overlay = Some(Overlay::Menu(menu));
+            }
+            Command::Quit => {
+                let text = vec!["Do you want to quit nfar?".to_string()];
+                self.ask(Dialog::message("Quit", &text, &["&Yes", "&No"], false), Ask::Quit);
+            }
+            Command::SwitchPanel => {
+                if self.visible[self.active.other().index()] {
+                    self.active = self.active.other();
+                }
+            }
+            Command::SwapPanels => {
+                self.panels.swap(0, 1);
+                self.active = self.active.other();
+                self.resize(self.size);
+            }
+            Command::TogglePanels => self.hide_panels(),
+            Command::ToggleLeft => self.toggle_panel(Side::Left),
+            Command::ToggleRight => self.toggle_panel(Side::Right),
+            Command::Reread => self.reread(side),
+            Command::ToggleHidden => {
+                let show = !self.panels[index].show_hidden;
+                for side in [Side::Left, Side::Right] {
+                    self.panels[side.index()].show_hidden = show;
+                    self.reread(side);
+                }
+            }
+            Command::SetView(view) => {
+                self.panels[index].view = view;
+                let rows = self.rows(side);
+                self.panels[index].scroll_into_view(rows);
+            }
+            Command::SetSort(sort) => {
+                let panel = &mut self.panels[index];
+                panel.reverse = panel.sort == sort && !panel.reverse;
+                panel.sort = sort;
+                self.reread(side);
+            }
+            Command::SelectGroup => self.ask_group(true),
+            Command::UnselectGroup => self.ask_group(false),
+            Command::InvertSelection => {
+                let panel = self.panel_mut();
+                for entry in panel.entries.iter().filter(|e| !e.is_dir) {
+                    if !panel.selected.remove(&entry.name) {
+                        panel.selected.insert(entry.name.clone());
+                    }
+                }
+            }
+            Command::GoRoot => self.go(side, "/".into()),
+            Command::GoHome => {
+                if let Some(home) = home() {
+                    self.go(side, home);
+                }
+            }
+            Command::SyncOther => self.go(self.active.other(), self.panel().dir.clone()),
+        }
+    }
+
+    fn ask(&mut self, dialog: Dialog, ask: Ask) {
+        self.overlay = Some(Overlay::Dialog(dialog, ask));
+    }
+
+    fn info(&mut self, title: &str, lines: Vec<String>) {
+        self.ask(Dialog::message(title, &lines, &["OK"], false), Ask::Info);
+    }
+
+    fn error(&mut self, title: &str, message: impl std::fmt::Display) {
+        let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
+        self.ask(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
+    }
+
+    fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
+        match ask {
+            Ask::Info => {}
+            Ask::Quit => self.quit = matches!(answer, Some((0, _))),
+            Ask::MakeFolder => {
+                let Some((0, name)) = answer else { return };
+                if !name.is_empty() {
+                    self.make_folder(&name);
+                }
+            }
+            Ask::EditNew => {
+                let Some((0, name)) = answer else { return };
+                if !name.is_empty() {
+                    let path = self.resolve(&name);
+                    self.open_editor(path, false);
+                }
+            }
+            Ask::Transfer { sources, dest, shown, moving } => {
+                let Some((0, text)) = answer else { return };
+                if text.is_empty() {
+                    return;
+                }
+                // The text is a lossy rendering; keep the exact path if untouched.
+                let dest = if text == shown { dest } else { self.resolve(&text) };
+                if text.ends_with('/') && !dest.is_dir() {
+                    if let Err(e) = nfar_fs::make_folder(&dest) {
+                        return self.error("Error", format!("{e:#}"));
+                    }
+                }
+                self.start_job(if moving {
+                    JobRequest::Move { sources, dest }
+                } else {
+                    JobRequest::Copy { sources, dest }
+                });
+            }
+            Ask::Delete { paths, wipe } => {
+                if let Some((0, _)) = answer {
+                    self.start_job(if wipe {
+                        JobRequest::Wipe { paths }
+                    } else {
+                        JobRequest::Trash { paths }
+                    });
+                }
+            }
+            Ask::Conflict { target, reply } => {
+                let choice = match answer {
+                    Some((0, _)) => ConflictReply::Overwrite,
+                    Some((1, _)) => ConflictReply::OverwriteAll,
+                    Some((2, _)) => ConflictReply::Skip,
+                    Some((3, _)) => ConflictReply::SkipAll,
+                    Some((4, _)) => {
+                        let name = target.file_name().map(display_name).unwrap_or_default();
+                        let dialog = Dialog::input("Rename", "New name:", &name, &["OK", "Cancel"]);
+                        return self.ask(dialog, Ask::ConflictName { reply });
+                    }
+                    _ => ConflictReply::Cancel,
+                };
+                let _ = reply.send(choice);
+            }
+            Ask::ConflictName { reply } => {
+                let _ = reply.send(match answer {
+                    Some((0, name)) => ConflictReply::Rename(name.into()),
+                    _ => ConflictReply::Cancel,
+                });
+            }
+            Ask::JobError { reply } => {
+                let _ = reply.send(match answer {
+                    Some((0, _)) => ErrorReply::Retry,
+                    Some((1, _)) => ErrorReply::Skip,
+                    Some((2, _)) => ErrorReply::SkipAll,
+                    _ => ErrorReply::Cancel,
+                });
+            }
+            Ask::Group { select } => {
+                let Some((0, mask)) = answer else { return };
+                let panel = self.panel_mut();
+                for entry in panel.entries.iter().filter(|e| !e.is_dir) {
+                    if nfar_fs::matches_mask(&entry.name, &mask) {
+                        if select {
+                            panel.selected.insert(entry.name.clone());
+                        } else {
+                            panel.selected.remove(&entry.name);
+                        }
+                    }
+                }
+            }
+            Ask::BigFile { path, view } => {
+                if let Some((0, _)) = answer {
+                    self.open_editor(path, view);
+                }
+            }
+        }
+    }
+
+    fn ask_group(&mut self, select: bool) {
+        let title = if select { "Select" } else { "Unselect" };
+        self.ask(Dialog::input(title, "File mask:", "*", &["OK", "Cancel"]), Ask::Group { select });
+    }
+
+    fn ask_transfer(&mut self, moving: bool) {
+        let sources = self.panel().targets();
+        if sources.is_empty() {
+            return;
+        }
+        let dest = self.panels[self.active.other().index()].dir.clone();
+        let mut shown = display_name(dest.as_os_str());
+        if !shown.ends_with('/') {
+            shown.push('/');
+        }
+        let (title, verb) =
+            if moving { ("Rename/Move", "Rename or move") } else { ("Copy", "Copy") };
+        let prompt = format!("{verb} {} to:", describe(&sources));
+        self.ask(
+            Dialog::input(title, &prompt, &shown, &[title, "Cancel"]),
+            Ask::Transfer { sources, dest, shown, moving },
+        );
+    }
+
+    fn ask_delete(&mut self, wipe: bool) {
+        let paths = self.panel().targets();
+        if paths.is_empty() {
+            return;
+        }
+        let what = describe(&paths);
+        let dialog = if wipe {
+            let text = [format!("Delete {what} for good?"), "This cannot be undone.".into()];
+            Dialog::message("Wipe", &text, &["&Wipe", "&Cancel"], true)
+        } else {
+            let text = [format!("Move {what} to the trash?")];
+            Dialog::message("Delete", &text, &["&Delete", "&Cancel"], false)
+        };
+        self.ask(dialog, Ask::Delete { paths, wipe });
+    }
+
+    fn make_folder(&mut self, name: &str) {
+        let path = self.resolve(name);
+        if let Err(e) = nfar_fs::make_folder(&path) {
+            return self.error("Error", format!("{e:#}"));
+        }
+        self.reread(Side::Left);
+        self.reread(Side::Right);
+        // `a/b/c` puts the cursor on `a`.
+        let top = path.strip_prefix(&self.panel().dir).ok().and_then(|p| p.iter().next());
+        if let Some(top) = top {
+            let rows = self.rows(self.active);
+            self.panels[self.active.index()].cursor_to(top, rows);
+        }
+    }
+
+    // ---- file jobs ----
+
+    fn start_job(&mut self, request: JobRequest) {
+        let (title, verb) = labels(request.kind());
+        let (tx, rx) = mpsc::channel();
+        let events = self.events.clone();
+        let forward = std::thread::Builder::new().name("job-events".into()).spawn(move || {
+            for event in rx {
+                if events.send(AppEvent::Job(event)).is_err() {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = forward {
+            return self.error("Error", e);
+        }
+        self.job = Some(Job {
+            dialog: Dialog::progress(title, verb, &Progress::default()),
+            handle: nfar_fs::start(request, tx),
+        });
+    }
+
+    fn job_event(&mut self, event: JobEvent) {
+        match event {
+            JobEvent::Progress(_, progress) => {
+                if let Some(job) = &mut self.job {
+                    job.dialog.set_progress(&progress);
+                }
+            }
+            JobEvent::Conflict { target, source, reply, .. } => {
+                let lines = [
+                    "File already exists".to_string(),
+                    display_name(target.as_os_str()),
+                    String::new(),
+                    file_line("New", &source),
+                    file_line("Existing", &target),
+                ];
+                let buttons = ["&Overwrite", "&All", "&Skip", "S&kip all", "&Rename", "&Cancel"];
+                self.ask(
+                    Dialog::message("Warning", &lines, &buttons, true),
+                    Ask::Conflict { target, reply },
+                );
+            }
+            JobEvent::Error { path, message, reply, .. } => {
+                let lines = [message, display_name(path.as_os_str())];
+                let buttons = ["&Retry", "&Skip", "S&kip all", "&Cancel"];
+                self.ask(Dialog::message("Error", &lines, &buttons, true), Ask::JobError { reply });
+            }
+            JobEvent::Done { cancelled, .. } => {
+                self.job = None;
+                if !cancelled {
+                    self.panel_mut().selected.clear();
+                }
+                self.reread(Side::Left);
+                self.reread(Side::Right);
+            }
+        }
+    }
+
+    // ---- panels ----
+
+    fn panel(&self) -> &PanelState {
+        &self.panels[self.active.index()]
+    }
+
+    fn panel_mut(&mut self) -> &mut PanelState {
+        &mut self.panels[self.active.index()]
+    }
+
+    fn rows(&self, side: Side) -> usize {
+        panel::rows(panel_areas(self.area())[side.index()].height)
+    }
+
+    fn resolve(&self, text: &str) -> PathBuf {
+        normalize(&self.panel().dir.join(expand_home(text)))
+    }
+
+    fn toggle_and_step(&mut self, delta: isize) {
+        let rows = self.rows(self.active);
+        let panel = self.panel_mut();
+        panel.toggle_current();
+        panel.move_cursor(delta, rows);
+    }
+
+    /// Read the panel's directory again, keeping the cursor and selection. If
+    /// the directory is gone, climb to the nearest one that still exists.
+    fn reread(&mut self, side: Side) {
+        let rows = self.rows(side);
+        let panel = &mut self.panels[side.index()];
+        let before = panel.dir.clone();
+        while !panel.dir.is_dir() && panel.dir.pop() {}
+        let moved = panel.dir != before;
+        match nfar_fs::read_dir(&panel.dir, panel.show_hidden) {
+            Ok(mut entries) => {
+                nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
+                let name = panel.current().map(|e| e.name.clone());
+                panel.entries = entries;
+                let PanelState { selected, entries, .. } = panel;
+                if !selected.is_empty() {
+                    let names: std::collections::HashSet<_> =
+                        entries.iter().map(|e| &e.name).collect();
+                    selected.retain(|n| names.contains(n));
+                }
+                panel.cursor_to(&name.unwrap_or_default(), rows);
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if self.overlay.is_none() {
+                    self.error("Cannot read the folder", e);
+                }
+            }
+        }
+        if moved {
+            self.rewatch();
+        }
+    }
+
+    fn go(&mut self, side: Side, dir: PathBuf) {
+        let rows = self.rows(side);
+        let panel = &mut self.panels[side.index()];
+        let mut entries = match nfar_fs::read_dir(&dir, panel.show_hidden) {
+            Ok(entries) => entries,
+            Err(e) => return self.error("Cannot open the folder", format!("{e:#}")),
+        };
+        nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
+        let came_from = panel.dir.strip_prefix(&dir).ok().and_then(|p| p.iter().next());
+        let came_from: OsString = came_from.unwrap_or_default().to_owned();
+        panel.dir = dir;
+        panel.entries = entries;
+        panel.selected.clear();
+        (panel.cursor, panel.top) = (0, 0);
+        panel.cursor_to(&came_from, rows);
+        self.rewatch();
+    }
+
+    fn rewatch(&mut self) {
+        if let Some(watcher) = &mut self.watcher {
+            watcher.watch(&[&self.panels[0].dir, &self.panels[1].dir]);
+        }
+    }
+
+    fn go_parent(&mut self) {
+        if let Some(parent) = self.panel().dir.parent().map(Path::to_owned) {
+            self.go(self.active, parent);
+        }
+    }
+
+    fn enter(&mut self) {
+        let Some(entry) = self.panel().current().cloned() else { return };
+        let path = self.panel().dir.join(&entry.name);
+        if entry.is_parent() {
+            self.go_parent();
+        } else if entry.is_dir {
+            self.go(self.active, path);
+        } else if entry.is_executable() {
+            match self.quoted(&PathBuf::from("./").join(&entry.name)) {
+                Some(line) => self.run_line(&line),
+                None => self.error("Cannot run", "The file name is not valid UTF-8."),
+            }
+        } else {
+            self.open_current(false);
+        }
+    }
+
+    // ---- editor ----
+
+    fn open_current(&mut self, view: bool) {
+        let Some(entry) = self.panel().current().cloned() else { return };
+        if entry.is_dir {
+            return self.enter();
+        }
+        let path = self.panel().dir.join(&entry.name);
+        if entry.kind == nfar_core::FileKind::Other {
+            return self.error("Cannot open", "This is a device, pipe or socket, not a file.");
+        }
+        if entry.size > BIG_FILE {
+            let lines = [
+                display_name(&entry.name),
+                format!("It is {} MB. Open it anyway?", entry.size >> 20),
+            ];
+            let dialog = Dialog::message("Big file", &lines, &["&Open", "&Cancel"], false);
+            return self.ask(dialog, Ask::BigFile { path, view });
+        }
+        self.open_editor(path, view);
+    }
+
+    fn open_editor(&mut self, path: PathBuf, view_only: bool) {
+        let far_keys = self.config.far_keys || self.config.nvim_config == NvimConfig::Bundled;
+        let (width, body) = self.body_size();
+        let tx = self.events.clone();
+        let nvim = Nvim::spawn(
+            nfar_nvim::Options {
+                program: self.config.nvim_program.clone(),
+                config: self.config.nvim_config.clone(),
+                far_keys,
+                view_only,
+                file: Some(path.clone()),
+                cwd: self.panel().dir.clone(),
+                width,
+                height: if far_keys { body } else { self.size.height.max(1) },
+            },
+            move || {
+                let _ = tx.send(AppEvent::Wake);
+            },
+        );
+        match nvim {
+            Ok(nvim) => {
+                self.editor =
+                    Some(Editor { nvim, file: Some(path), keybar: far_keys.then_some(view_only) });
+            }
+            Err(e) => self.error("Cannot start Neovim", format!("{e:#}")),
+        }
+    }
+
+    // ---- shell ----
+
+    fn poll_children(&mut self) {
+        let status = self.editor.as_ref().map(|e| e.nvim.status());
+        if let Some(status @ (Status::Exited | Status::Failed(_))) = status {
+            let file = self.editor.take().and_then(|e| e.file);
+            self.reread(Side::Left);
+            self.reread(Side::Right);
+            if let Some(name) = file
+                .as_deref()
+                .filter(|f| f.parent() == Some(&self.panel().dir))
+                .and_then(Path::file_name)
+            {
+                let rows = self.rows(self.active);
+                self.panels[self.active.index()].cursor_to(name, rows);
+            }
+            if let Status::Failed(message) = status {
+                self.error("Neovim stopped", message);
+            }
+        }
+
+        if self.shell.as_ref().is_some_and(|s| !s.is_alive()) {
+            self.shell = None;
+            self.show_panels();
+        }
+        // Give the shell a moment to start the command before looking.
+        let finished =
+            self.command_started.is_some_and(|t| t.elapsed() > Duration::from_millis(200))
+                && self.shell.as_ref().is_some_and(|s| !s.is_busy());
+        if finished {
+            self.show_panels();
+        }
+    }
+
+    fn show_panels(&mut self) {
+        self.command_started = None;
+        self.visible = [true; 2];
+        self.reread(Side::Left);
+        self.reread(Side::Right);
+    }
+
+    fn hide_panels(&mut self) {
+        match self.ensure_shell() {
+            Ok(_) => self.visible = [false; 2],
+            Err(e) => self.error("Cannot start the shell", format!("{e:#}")),
+        }
+    }
+
+    fn toggle_panel(&mut self, side: Side) {
+        let visible = &mut self.visible;
+        visible[side.index()] = !visible[side.index()];
+        if *visible == [false; 2] {
+            return self.hide_panels();
+        }
+        if !visible[self.active.index()] {
+            self.active = self.active.other();
+        }
+        let _ = self.ensure_shell();
+    }
+
+    fn ensure_shell(&mut self) -> Result<&mut Shell> {
+        if self.shell.is_none() {
+            let (width, height) = self.body_size();
+            let tx = self.events.clone();
+            let shell = Shell::spawn(&self.panel().dir, width, height, move || {
+                let _ = tx.send(AppEvent::Wake);
+            })?;
+            self.shell = Some(shell);
+        }
+        self.shell.as_mut().context("no shell")
+    }
+
+    fn run_command_line(&mut self) {
+        let line = self.command_line.text().trim().to_owned();
+        self.command_line.clear();
+        if line.is_empty() {
+            return;
+        }
+        if self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        self.history_pos = self.history.len();
+        match cd_target(&line) {
+            Some("") => self.command(Command::GoHome, None),
+            Some(dir) => {
+                let dir = self.resolve(dir);
+                self.go(self.active, dir);
+            }
+            None => self.run_line(&line),
+        }
+    }
+
+    fn run_line(&mut self, line: &str) {
+        let dir = self.panel().dir.clone();
+        match self.ensure_shell() {
+            // Typing into whatever is running would feed it the command as input.
+            Ok(shell) if shell.is_busy() => {
+                self.error("Shell is busy", "Something is still running. Ctrl+O shows it.")
+            }
+            Ok(shell) => {
+                shell.run(&dir, line);
+                self.command_started = Some(Instant::now());
+                self.visible = [false; 2];
+            }
+            Err(e) => self.error("Cannot start the shell", format!("{e:#}")),
+        }
+    }
+
+    fn recall(&mut self, delta: isize) {
+        self.history_pos = self.history_pos.saturating_add_signed(delta).min(self.history.len());
+        let line = self.history.get(self.history_pos).map_or("", String::as_str);
+        self.command_line = InputLine::new(line);
+    }
+
+    fn quoted(&self, path: &Path) -> Option<String> {
+        nfar_term::quote(path.as_os_str()).into_string().ok()
+    }
+
+    fn insert_name(&mut self) {
+        let Some(name) = self.panel().current().map(|e| PathBuf::from(&e.name)) else { return };
+        match self.quoted(&name) {
+            Some(text) => self.command_line.insert(&format!("{text} ")),
+            None => self.error("Cannot insert", "The file name is not valid UTF-8."),
+        }
+    }
+
+    // ---- user menu ----
+
+    fn user_menu(&mut self) {
+        if self.config.menu.is_empty() {
+            let lines = USER_MENU_HELP.lines().map(Into::into).collect();
+            return self.info("User menu", lines);
+        }
+        let titles: Vec<String> = self.config.menu.iter().map(|m| m.title.clone()).collect();
+        self.overlay = Some(Overlay::UserMenu(ListMenu::new("User menu", &titles)));
+    }
+
+    fn run_menu_item(&mut self, index: usize) {
+        let Some(command) = self.config.menu.get(index).map(|m| m.command.clone()) else { return };
+        let panel = self.panel();
+        let files: Vec<PathBuf> =
+            panel.targets().iter().filter_map(|p| p.file_name()).map(PathBuf::from).collect();
+        let name = panel.current().map(|e| PathBuf::from(&e.name)).unwrap_or_default();
+        let other = &self.panels[self.active.other().index()].dir;
+        let files: Option<Vec<String>> = files.iter().map(|f| self.quoted(f)).collect();
+        let values = (|| {
+            Some([
+                ("{name}", self.quoted(&name)?),
+                ("{files}", files?.join(" ")),
+                ("{dir}", self.quoted(&panel.dir)?),
+                ("{other}", self.quoted(other)?),
+            ])
+        })();
+        match values {
+            Some(values) => self.run_line(&fill(&command, &values)),
+            None => self.error("Cannot run", "A file name is not valid UTF-8."),
+        }
+    }
+}
+
+/// Replace placeholders in one pass, so a file named `{dir}` stays itself.
+fn fill(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        match values.iter().find(|(key, _)| rest.starts_with(key)) {
+            Some((key, value)) => {
+                out.push_str(value);
+                rest = &rest[key.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// The argument of a plain `cd`, which moves the panel instead of the shell.
+/// Anything the shell would have to interpret is left to the shell.
+fn cd_target(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("cd")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = rest.strip_prefix(quote).and_then(|r| r.strip_suffix(quote)) {
+            let special: &[char] = if quote == '"' { &['"', '$', '`', '\\'] } else { &['\''] };
+            return (!inner.contains(special)).then_some(inner);
+        }
+    }
+    let shell_syntax = |c: char| c.is_whitespace() || "&|;<>()$`\\\"'*?[]{}#!".contains(c);
+    (rest != "-" && !rest.contains(shell_syntax)).then_some(rest)
+}
+
+fn describe(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => format!("\"{}\"", one.file_name().map(display_name).unwrap_or_default()),
+        many => format!("{} items", many.len()),
+    }
+}
+
+fn file_line(label: &str, path: &Path) -> String {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => format!(
+            "{label:<9}{:>14} bytes  {}",
+            meta.len(),
+            meta.modified().map(nfar_ui::format_time).unwrap_or_default()
+        ),
+        Err(_) => format!("{label:<9}?"),
+    }
+}
+
+fn labels(kind: JobKind) -> (&'static str, &'static str) {
+    match kind {
+        JobKind::Copy => ("Copy", "Copying the file"),
+        JobKind::Move => ("Move", "Moving the file"),
+        JobKind::Trash => ("Delete", "Moving to the trash"),
+        JobKind::Wipe => ("Wipe", "Deleting"),
+    }
+}
+
+const HELP: &str = "\
+F3 view, F4 edit, Shift+F4 edit a new file
+F5 copy, F6 rename or move, F7 make a folder
+F8 to the trash, Shift+F8 delete for good
+Tab other panel, Ins select, + - * select by mask
+Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
+Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
+Ctrl+H hidden files, Ctrl+1..3 view, Ctrl+F3..F7 sort
+Ctrl+E Ctrl+X command history, Ctrl+Enter insert name
+In the editor: F2 save, F7 search, F10 quit";
+
+const USER_MENU_HELP: &str = "\
+The menu is empty. Add commands to config.toml:
+
+[[menu]]
+title = \"Pack selected files\"
+command = \"tar czf files.tar.gz -- {files}\"";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cd_moves_the_panel_only_when_plain() {
+        assert_eq!(cd_target("cd"), Some(""));
+        assert_eq!(cd_target("cd src"), Some("src"));
+        assert_eq!(cd_target("cd \"a b\""), Some("a b"));
+        for line in
+            ["cd a && ls", "cd $HOME", "cd -", "cdx", "cd a b", "cd \"$X\"", "cd \"a\" \"b\""]
+        {
+            assert_eq!(cd_target(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn placeholders_are_filled_once() {
+        let values = [("{name}", "'{dir}'".to_string()), ("{dir}", "/x".to_string())];
+        assert_eq!(fill("a {name} {dir} {z} {", &values), "a '{dir}' /x {z} {");
+    }
+}

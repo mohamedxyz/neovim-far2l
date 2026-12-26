@@ -1,0 +1,195 @@
+use anyhow::{Context, Result, bail};
+use nfar_nvim::NvimConfig;
+use serde::Deserialize;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "\
+nfar, a far2l-style file manager with Neovim inside
+
+Usage: nfar [OPTIONS] [LEFT_DIR [RIGHT_DIR]]
+
+Options:
+      --nvim-config <WHAT>  bundled (default), user, or a path to an init file
+      --nvim <PROGRAM>      Neovim to run (default: nvim)
+      --far-keys            Far's F2/F7/F10 in the editor with your own config too
+      --config <FILE>       Settings file (default: ~/.config/nfar/config.toml)
+  -h, --help
+  -V, --version
+";
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct File {
+    nvim: NvimSection,
+    show_hidden: bool,
+    menu: Vec<MenuItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct NvimSection {
+    config: Option<String>,
+    program: Option<String>,
+    far_keys: bool,
+}
+
+/// An entry of the F2 user menu.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    pub title: String,
+    /// Shell command. `{name}`, `{files}`, `{dir}` and `{other}` are replaced
+    /// with quoted paths.
+    pub command: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub nvim_program: PathBuf,
+    pub nvim_config: NvimConfig,
+    pub far_keys: bool,
+    pub show_hidden: bool,
+    pub menu: Vec<MenuItem>,
+    pub dirs: [PathBuf; 2],
+}
+
+pub enum Start {
+    Run(Config),
+    Print(String),
+}
+
+pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
+    let mut args = args;
+    let (mut nvim_config, mut program, mut file, mut far_keys) = (None, None, None, false);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut only_dirs = false;
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().with_context(|| format!("{name} needs a value"));
+        match arg.to_str() {
+            _ if only_dirs => dirs.push(arg.into()),
+            Some("--") => only_dirs = true,
+            Some("-h" | "--help") => return Ok(Start::Print(USAGE.into())),
+            Some("-V" | "--version") => {
+                return Ok(Start::Print(format!("nfar {}\n", env!("CARGO_PKG_VERSION"))));
+            }
+            Some("--nvim-config") => nvim_config = Some(value("--nvim-config")?),
+            Some("--nvim") => program = Some(value("--nvim")?),
+            Some("--config") => file = Some(PathBuf::from(value("--config")?)),
+            Some("--far-keys") => far_keys = true,
+            Some(s) if s.starts_with('-') => bail!("unknown option {s} (try --help)"),
+            _ => dirs.push(arg.into()),
+        }
+    }
+    if dirs.len() > 2 {
+        bail!("at most two directories (try --help)");
+    }
+
+    let settings = read_file(file.as_deref())?;
+    let choice = nvim_config.or(settings.nvim.config.map(Into::into));
+    let cwd = std::env::current_dir().context("the current directory is gone")?;
+    let resolve = |p: Option<&PathBuf>| {
+        let dir = p.map_or(cwd.clone(), |p| normalize(&cwd.join(p)));
+        if dir.is_dir() { Ok(dir) } else { bail!("not a directory: {}", dir.display()) }
+    };
+    Ok(Start::Run(Config {
+        nvim_program: program
+            .map(PathBuf::from)
+            .or(settings.nvim.program.map(|p| expand_home(&p)))
+            .unwrap_or_else(|| "nvim".into()),
+        nvim_config: parse_nvim_config(choice.as_deref(), &cwd)?,
+        far_keys: far_keys || settings.nvim.far_keys,
+        show_hidden: settings.show_hidden,
+        menu: settings.menu,
+        dirs: [resolve(dirs.first())?, resolve(dirs.get(1))?],
+    }))
+}
+
+fn parse_nvim_config(choice: Option<&OsStr>, cwd: &Path) -> Result<NvimConfig> {
+    match choice.map(|c| (c, c.to_str())) {
+        None | Some((_, Some("bundled"))) => Ok(NvimConfig::Bundled),
+        Some((_, Some("user"))) => Ok(NvimConfig::User),
+        Some((raw, text)) => {
+            let path = cwd.join(text.map_or_else(|| raw.into(), expand_home));
+            if !path.is_file() {
+                bail!("Neovim config not found: {}", path.display());
+            }
+            Ok(NvimConfig::Path(path))
+        }
+    }
+}
+
+fn read_file(explicit: Option<&Path>) -> Result<File> {
+    let default = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home().map(|h| h.join(".config")))
+        .map(|d| d.join("nfar/config.toml"));
+    let Some(path) = explicit.or(default.as_deref()) else { return Ok(File::default()) };
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            toml::from_str(&text).with_context(|| format!("bad settings in {}", path.display()))
+        }
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(File::default())
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+pub fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|p| !p.as_os_str().is_empty())
+}
+
+pub fn expand_home(text: &str) -> PathBuf {
+    match (text.strip_prefix('~'), home()) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
+        _ => text.into(),
+    }
+}
+
+/// Resolve `.` and `..` by text, the way a shell's `cd` does, keeping symlinks.
+pub fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_file() {
+        let f: File = toml::from_str(
+            "show_hidden = true\n[nvim]\nconfig = \"user\"\nfar_keys = true\n[[menu]]\ntitle = \"T\"\ncommand = \"ls {files}\"",
+        )
+        .unwrap();
+        assert!(f.show_hidden && f.nvim.far_keys && f.menu.len() == 1);
+        assert!(toml::from_str::<File>("typo = 1").is_err());
+    }
+
+    #[test]
+    fn nvim_choices() {
+        let cwd = Path::new("/");
+        assert_eq!(parse_nvim_config(None, cwd).unwrap(), NvimConfig::Bundled);
+        assert_eq!(parse_nvim_config(Some("user".as_ref()), cwd).unwrap(), NvimConfig::User);
+        assert!(parse_nvim_config(Some("/no/such.lua".as_ref()), cwd).is_err());
+    }
+
+    #[test]
+    fn normalizing() {
+        assert_eq!(normalize(Path::new("/a/./b/../c/")), Path::new("/a/c"));
+        assert_eq!(normalize(Path::new("/../..")), Path::new("/"));
+    }
+}
