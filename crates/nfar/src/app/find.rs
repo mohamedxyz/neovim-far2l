@@ -315,8 +315,12 @@ impl App {
                         self.open_editor(path, wish == Wish::View, StartAt::Top)
                     }
                 }
-                if self.editor.is_some() {
-                    self.results = Some((picker, Pick::Changes { root, all, shown }));
+                let list = Some((picker, Pick::Changes { root, all, shown }));
+                match &mut self.comparing {
+                    // Kept until there is something to show.
+                    Some(comparing) if self.editor.is_none() => comparing.list = list,
+                    _ if self.editor.is_some() => self.results = list,
+                    _ => {}
                 }
             }
             Pick::Files { root, hits, .. } => {

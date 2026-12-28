@@ -86,6 +86,13 @@ impl App {
         if ssh.exists() {
             command.env("NFAR_SSH", ssh);
         }
+        // Programs that stand in for the real ones.
+        let stand_ins = root.path().join("bin");
+        if stand_ins.exists() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let both = std::iter::once(stand_ins).chain(std::env::split_paths(&path));
+            command.env("PATH", std::env::join_paths(both).unwrap());
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         let child = pty.slave.spawn_command(command).unwrap();
@@ -1459,4 +1466,50 @@ fn quitting_says_where_an_unsent_edit_is() {
 #[test]
 fn quitting_says_where_an_edit_that_failed_to_arrive_is() {
     quit_while_saving(Some("-KILL"));
+}
+
+/// A `git` that does not answer for a committed file while `hold` exists.
+#[cfg(unix)]
+fn slow_git(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    repository(root);
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|p| p.is_file()).unwrap();
+    let (real, hold) = (real.display(), root.join("hold"));
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *ls-tree*) while [ -e '{}' ]; do sleep 0.05; done;; esac\n\
+         exec '{real}' \"$@\"\n",
+        hold.display()
+    );
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::write(root.join("bin/git"), script).unwrap();
+    fs::set_permissions(root.join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&hold, "").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_git_does_not_freeze_comparing() {
+    let mut app = App::start_with(&[], slow_git);
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(ALT_D);
+    app.wait("Reading");
+    app.send("still here");
+    app.wait("still here");
+    fs::remove_file(app.path("hold")).unwrap();
+    app.wait("alpha");
+    app.send(F10);
+    app.wait("5Copy");
+
+    // Not once the user has gone to the other panel.
+    fs::write(app.path("hold"), "").unwrap();
+    app.send(ALT_D);
+    app.wait("Reading");
+    app.send("\t");
+    fs::remove_file(app.path("hold")).unwrap();
+    app.wait_gone("Reading");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(app.text().contains("5Copy"), "{}", app.text());
+    app.quit();
 }

@@ -195,6 +195,7 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
+    comparing: Option<editor::Comparing>,
     /// Files on their way here.
     fetching: usize,
     /// Edited files on their way back, and the local copy of each.
@@ -267,6 +268,7 @@ impl App {
             quick: None,
             vfs: Vfs::default(),
             awaited: [None, None],
+            comparing: None,
             fetching: 0,
             storing: Vec::new(),
             lent: Vec::new(),

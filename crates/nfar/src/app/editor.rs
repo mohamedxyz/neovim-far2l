@@ -3,6 +3,7 @@
 use super::*;
 use nfar_fs::Renames;
 use nfar_nvim::QuickfixItem;
+use nfar_ui::Picker;
 use nfar_vfs::Stamp;
 use tempfile::TempPath;
 
@@ -40,6 +41,15 @@ pub(super) enum Purpose {
         before: Vec<OsString>,
         list: TempPath,
     },
+}
+
+/// A comparison that waits for Git.
+pub(super) struct Comparing {
+    path: PathBuf,
+    /// The panel's folder when it was asked for.
+    from: PathBuf,
+    /// The list it was picked from, to go back to.
+    pub list: Option<(Box<Picker>, find::Pick)>,
 }
 
 /// What to open, beyond the file itself.
@@ -159,10 +169,32 @@ impl App {
         if self.only_here("Cannot compare") {
             return;
         }
-        let older = match nfar_git::last_committed(&path) {
-            Ok(older) => older,
-            Err(e) => return self.error("Cannot compare", format!("{e:#}")),
-        };
+        let from = self.panel().dir.clone();
+        self.comparing = Some(Comparing { path: path.clone(), from, list: None });
+        self.fetching += 1;
+        self.away(move |_| {
+            let older = nfar_git::last_committed(&path);
+            elsewhere::Report::Committed { path, older }
+        });
+    }
+
+    /// Git has answered.
+    pub(super) fn compared(&mut self, path: PathBuf, older: anyhow::Result<Vec<u8>>) {
+        // Another file may have been asked for since.
+        let Some(asked) = self.comparing.take_if(|c| c.path == path) else { return };
+        if self.moved_on(Some(&asked.from)) {
+            return;
+        }
+        match older {
+            Ok(older) => self.show_compared(path, &older),
+            Err(e) => self.error("Cannot compare", format!("{e:#}")),
+        }
+        if self.editor.is_some() {
+            self.results = asked.list;
+        }
+    }
+
+    fn show_compared(&mut self, path: PathBuf, older: &[u8]) {
         // The ending tells Neovim how to colour it.
         let suffix = path.extension().map_or(OsString::new(), |e| {
             let mut suffix = OsString::from(".");
@@ -171,9 +203,9 @@ impl App {
         });
         let suffix = suffix.to_string_lossy();
         if !path.exists() {
-            return self.view_text("deleted-", &suffix, &older, StartAt::Top);
+            return self.view_text("deleted-", &suffix, older, StartAt::Top);
         }
-        match temporary("last-commit-", &suffix, &older) {
+        match temporary("last-commit-", &suffix, older) {
             Ok(file) => {
                 let how = Opening {
                     view_only: false,
