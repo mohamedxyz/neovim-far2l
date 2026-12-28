@@ -2,7 +2,7 @@
 //! ignored, and an entry that makes no sense is left out on its own.
 
 use crate::PanelMemory;
-use crate::data::{Data, MAX_COMMANDS, MAX_RANK_SUM, Visited};
+use crate::data::{Data, MAX_COMMANDS, MAX_RANK_SUM, MAX_TRUSTED, Trusted, Visited};
 use nfar_core::{SortMode, ViewMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -86,6 +86,11 @@ pub fn write(data: &Data) -> Vec<u8> {
         .iter()
         .map(|v| json!({ "path": write_path(&v.path), "rank": v.rank, "time": v.time }))
         .collect();
+    let trusted: Vec<Value> = data
+        .trusted
+        .iter()
+        .map(|t| json!({ "path": write_path(&t.path), "sha256": t.sha256 }))
+        .collect();
     let bookmarks: Vec<Value> = data.bookmarks.iter().map(|p| write_path(p)).collect();
     let panels = data.panels.as_ref().map(|p| p.iter().map(write_panel).collect::<Vec<_>>());
     let all = json!({
@@ -93,6 +98,7 @@ pub fn write(data: &Data) -> Vec<u8> {
         "commands": data.commands,
         "bookmarks": bookmarks,
         "visited": visited,
+        "trusted": trusted,
     });
     all.to_string().into_bytes()
 }
@@ -105,11 +111,14 @@ pub fn read(text: &[u8]) -> Option<Data> {
     let commands: Vec<String> =
         list("commands").iter().filter_map(Value::as_str).map(str::to_owned).collect();
     let excess = commands.len().saturating_sub(MAX_COMMANDS);
+    let trusted: Vec<Trusted> = list("trusted").iter().filter_map(read_trusted).collect();
+    let untrusted = trusted.len().saturating_sub(MAX_TRUSTED);
     Some(Data {
         panels: read_panels(list("panels")),
         commands: commands[excess..].to_vec(),
         bookmarks: list("bookmarks").iter().filter_map(read_path).collect(),
         visited: list("visited").iter().filter_map(read_visited).collect(),
+        trusted: trusted[untrusted..].to_vec(),
     })
 }
 
@@ -119,6 +128,12 @@ fn read_visited(value: &Value) -> Option<Visited> {
     let time = value.get("time").and_then(Value::as_u64).unwrap_or(0);
     // A rank edited out of all proportion would age everything else away.
     Some(Visited { path, rank: rank.clamp(0.0, MAX_RANK_SUM), time })
+}
+
+fn read_trusted(value: &Value) -> Option<Trusted> {
+    let path = read_path(value.get("path")?)?;
+    let sha256 = value.get("sha256")?.as_str()?.to_owned();
+    Some(Trusted { path, sha256 })
 }
 
 fn read_panels(panels: &[Value]) -> Option<[PanelMemory; 2]> {
