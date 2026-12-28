@@ -90,7 +90,7 @@ impl App {
 
     /// An edited copy goes back to where it came from.
     pub(super) fn store(&mut self, copy: TempPath, path: PathBuf) {
-        self.storing += 1;
+        self.storing.push(path.clone());
         self.away(move |vfs| {
             let result = vfs.store(&copy, &path);
             Report::Stored { path, copy, result }
@@ -134,7 +134,9 @@ impl App {
                 }
             }
             Report::Stored { path, copy, result } => {
-                self.storing -= 1;
+                if let Some(at) = self.storing.iter().position(|p| *p == path) {
+                    self.storing.remove(at);
+                }
                 match result {
                     Ok(()) => self.reread(self.active),
                     // The work of the user must not vanish with the copy.
@@ -163,8 +165,14 @@ impl App {
             self.lent.push(copy);
             return;
         }
-        // Something else has come up while it was on its way.
-        if self.editor.is_some() || self.overlay.is_some() {
+        // Something else has come up, or the user has gone elsewhere, while it was
+        // on its way. An editor now would take keys meant for something else.
+        if self.editor.is_some()
+            || self.overlay.is_some()
+            || self.visible == [false; 2]
+            || self.job.as_ref().is_some_and(|job| !job.background)
+            || path.parent() != Some(&self.panel().dir)
+        {
             return;
         }
         let read_only = matches!(Place::of(&path), Place::Archive { .. });

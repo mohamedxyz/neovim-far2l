@@ -103,7 +103,8 @@ enum Ask {
     Group {
         select: bool,
     },
-    Undo,
+    /// With the number of steps made when it was shown.
+    Undo(u64),
     Connect(Side),
     BigFile {
         path: PathBuf,
@@ -183,13 +184,15 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
-    /// Files on their way here, and back.
+    /// Files on their way here, and those on their way back.
     fetching: usize,
-    storing: usize,
+    storing: Vec<PathBuf>,
     /// Copies that other programs were given.
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
     steps: Vec<undo::Step>,
+    /// How many steps there have ever been.
+    stepped: u64,
     shell: Option<Shell>,
     /// Set while a command started from the command line is running.
     command_started: Option<Instant>,
@@ -252,9 +255,10 @@ impl App {
             vfs: Vfs::default(),
             awaited: [None, None],
             fetching: 0,
-            storing: 0,
+            storing: Vec::new(),
             lent: Vec::new(),
             steps: Vec::new(),
+            stepped: 0,
             shell: None,
             command_started: None,
             shell_was_in: None,
@@ -404,7 +408,7 @@ impl App {
         if self.fetching > 0 || self.awaited.iter().any(Option::is_some) {
             clock = format!("Reading… {clock}");
         }
-        if self.storing > 0 {
+        if !self.storing.is_empty() {
             clock = format!("Saving… {clock}");
         }
         let Some(job) = self.job.as_ref().filter(|j| j.background) else { return clock };
@@ -873,9 +877,11 @@ impl App {
             Command::Connect => self.ask_connect(side),
             Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
-                // On Windows, the root of the current drive or share.
-                let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
-                self.go(side, root.unwrap_or_default());
+                // On Windows, the root of the current drive or share. As far up as
+                // `..` goes: by text, another machine's path leads to nothing.
+                let dir = self.panels[index].dir.clone();
+                let up = std::iter::successors(Some(dir), |dir| elsewhere::parent(dir));
+                self.go(side, up.last().unwrap_or_default());
             }
             Command::GoHome => {
                 if let Some(home) = home() {
@@ -895,6 +901,12 @@ impl App {
     }
 
     fn error(&mut self, title: &str, message: impl std::fmt::Display) {
+        // A job takes a question that goes unanswered for Cancel: ask it again later.
+        if let Some(Overlay::Dialog(dialog, ask)) = self.overlay.take()
+            && matches!(ask, Ask::Conflict { .. } | Ask::ConflictName { .. } | Ask::JobError { .. })
+        {
+            self.job_question(*dialog, ask);
+        }
         let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
         self.ask(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
     }
@@ -913,6 +925,11 @@ impl App {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
                     let path = self.resolve(&name);
+                    // Neovim is only given files that it can write.
+                    if nfar_vfs::is_virtual(&path) {
+                        let why = "This only works in folders on this computer.";
+                        return self.error("Cannot edit", why);
+                    }
                     self.open_editor(path, false, StartAt::Top);
                 }
             }
@@ -1010,9 +1027,10 @@ impl App {
                     self.connect(side, target);
                 }
             }
-            Ask::Undo => {
+            Ask::Undo(stepped) => {
                 if let Some((0, _)) = answer {
-                    self.undo();
+                    // A job may have ended meanwhile; then show what is last now.
+                    if stepped == self.stepped { self.undo() } else { self.ask_undo() }
                 }
             }
             Ask::Trust(project) => {
@@ -1204,7 +1222,7 @@ impl App {
             });
         }
         out.extend(self.unsaved());
-        if self.storing > 0 {
+        if !self.storing.is_empty() {
             out.push("A file is still being saved on another machine.".into());
         }
         if let Some(job) = &self.job {
@@ -1298,7 +1316,12 @@ impl App {
     /// the directory is gone, climb to the nearest one that still exists.
     fn reread(&mut self, side: Side) {
         if self.is_elsewhere(side) {
-            return self.list(side, self.panels[side.index()].dir.clone());
+            let dir = self.panels[side.index()].dir.clone();
+            // Not while on the way to another folder: that listing is still wanted.
+            if self.awaited[side.index()].as_ref().is_none_or(|to| *to == dir) {
+                self.list(side, dir);
+            }
+            return;
         }
         let panel = &mut self.panels[side.index()];
         let before = panel.dir.clone();

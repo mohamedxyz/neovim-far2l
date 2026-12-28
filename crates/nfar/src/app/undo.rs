@@ -17,6 +17,7 @@ impl App {
             self.steps.remove(0);
         }
         self.steps.push(step);
+        self.stepped += 1;
     }
 
     pub(super) fn ask_undo(&mut self) {
@@ -44,7 +45,7 @@ impl App {
             lines.push(format!("and {} more", count - 1));
         }
         let dialog = Dialog::message("Undo", &lines, &["&Undo", "&Cancel"], false);
-        self.ask(dialog, Ask::Undo);
+        self.ask(dialog, Ask::Undo(self.stepped));
     }
 
     pub(super) fn undo(&mut self) {
