@@ -1304,7 +1304,12 @@ impl App {
     /// the directory is gone, climb to the nearest one that still exists.
     fn reread(&mut self, side: Side) {
         if self.is_elsewhere(side) {
-            return self.list(side, self.panels[side.index()].dir.clone());
+            let dir = self.panels[side.index()].dir.clone();
+            // Not while on the way to another folder: that listing is still wanted.
+            if self.awaited[side.index()].as_ref().is_none_or(|to| *to == dir) {
+                self.list(side, dir);
+            }
+            return;
         }
         let panel = &mut self.panels[side.index()];
         let before = panel.dir.clone();

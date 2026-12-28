@@ -1293,3 +1293,22 @@ fn a_file_still_being_saved_is_not_opened_for_editing() {
     assert_eq!(fs::read(app.path("far/remote.txt")).unwrap(), b"NOT far away\n");
     app.quit();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_reread_does_not_drop_the_way_to_another_folder() {
+    let Some(mut app) = on_another_machine() else { return };
+    server(&app, "-STOP");
+    app.send(DOWN);
+    app.send("\r");
+    app.wait("Reading");
+    // Meanwhile, in the other panel.
+    app.send("\t");
+    app.send(F7);
+    app.wait("Create the folder");
+    app.send("new\r");
+    app.until("the folder", || app.path("right/new").is_dir());
+    server(&app, "-CONT");
+    app.wait("inner.txt");
+    app.quit();
+}
