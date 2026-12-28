@@ -81,6 +81,11 @@ impl App {
         } else {
             command.env("SHELL", "/bin/sh");
         }
+        // A stand-in that needs no network; see `ssh_server`.
+        let ssh = root.path().join("ssh");
+        if ssh.exists() {
+            command.env("NFAR_SSH", ssh);
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         let child = pty.slave.spawn_command(command).unwrap();
@@ -1030,5 +1035,132 @@ fn quick_view_follows_the_cursor() {
     app.wait_gone("alpha");
     app.send("\t");
     app.wait_gone("beta");
+    app.quit();
+}
+
+/// `tar` comes with every system, Windows included.
+fn tar(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("tar").args(args).current_dir(dir).status();
+    assert!(done.unwrap().success());
+}
+
+#[test]
+fn archives_open_like_folders() {
+    let mut app = App::start_with(&[], |root| {
+        let left = root.join("left");
+        fs::create_dir(left.join("inside")).unwrap();
+        fs::write(left.join("inside/deep.txt"), "from the deep\n").unwrap();
+        tar(&left, &["czf", "c.tar.gz", "inside", "a.txt"]);
+        fs::remove_dir_all(left.join("inside")).unwrap();
+    });
+    app.wait("c.tar.gz");
+    app.send("\x1b[F\r");
+    app.until("the archive", || left_title(&app).contains("c.tar.gz"));
+    app.wait("inside");
+    app.send(DOWN);
+    app.send("\r");
+    app.wait("deep.txt");
+    app.send(DOWN);
+    app.send(F3);
+    app.wait("from the deep");
+    app.send(F10);
+    app.wait("5Copy");
+    app.send(SHIFT_F8);
+    app.wait("Archives can only be read");
+    app.send("\r");
+    app.wait_gone("Archives can only be read");
+    app.send(F5);
+    app.wait("Copy deep.txt");
+    app.send("\r");
+    let copy = app.path("right/deep.txt");
+    app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"from the deep\n"));
+    app.wait_job();
+    // Out again, with the cursor on where we came from.
+    app.send("\x1b[H\r");
+    app.wait_gone("deep.txt          │                   ║║");
+    app.until("the top of the archive", || !left_title(&app).contains("inside"));
+    app.send("\x1b[H\r");
+    app.until("the folder", || !left_title(&app).contains("c.tar.gz"));
+    app.wait("b.txt");
+    app.quit();
+}
+
+/// An `ssh` that runs OpenSSH's file server right here. False if there is none.
+#[cfg(unix)]
+fn ssh_server(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let places = [
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        "/usr/lib/ssh/sftp-server",
+    ];
+    let Some(server) = places.iter().find(|p| Path::new(p).exists()) else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no sftp-server");
+        return false;
+    };
+    let far = root.join("far");
+    fs::create_dir(&far).unwrap();
+    fs::write(far.join("remote.txt"), "far away\n").unwrap();
+    let ssh = root.join("ssh");
+    let script = format!("#!/bin/sh\ncd '{}' && exec {server}\n", far.display());
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn works_on_other_machines() {
+    let mut there = false;
+    let mut app = App::start_with(&[], |root| there = ssh_server(root));
+    if !there {
+        return;
+    }
+    app.send("\x1bs");
+    app.wait("Connect by SSH");
+    app.send("me@example\r");
+    app.wait("remote.txt");
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iNOT ");
+    app.wait("NOT far away");
+    app.send(F2);
+    app.send(F10);
+    app.wait("5Copy");
+    let remote = app.path("far/remote.txt");
+    app.until("the edit to arrive", || fs::read(&remote).is_ok_and(|t| t == b"NOT far away\n"));
+
+    app.send(F5);
+    app.wait("Copy remote.txt");
+    app.send("\r");
+    let copy = app.path("right/remote.txt");
+    app.until("the download", || fs::read(&copy).is_ok_and(|t| t == b"NOT far away\n"));
+    app.wait_job();
+
+    app.send(F7);
+    app.wait("Create the folder");
+    app.send("made\r");
+    app.until("the folder", || app.path("far/made").is_dir());
+    app.wait("made ");
+
+    // And from here to there.
+    app.send("\t\x1b[F");
+    app.send(F6);
+    app.wait("move remote.txt");
+    app.send("\r");
+    app.wait("already exists");
+    app.send("\x1b");
+    app.wait_gone("already exists");
+    app.wait_job();
+    assert!(copy.exists());
+
+    app.send("\t\x1b[F");
+    app.send(SHIFT_F8);
+    app.wait("for good");
+    app.send("w");
+    app.until("the file to go", || !remote.exists());
+    app.wait_job();
     app.quit();
 }

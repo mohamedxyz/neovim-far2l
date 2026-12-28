@@ -1,6 +1,6 @@
 # nfar: a far2l-style file manager in Rust, with real Neovim inside
 
-Status: **v0.1 is built**, with the daily-use fixes in it. [What's next](#6-whats-next).
+Status: **v0.4 is built**. [What's next](#6-whats-next).
 `nfar` is a working name for the binary.
 
 ## 1. What we're building
@@ -21,7 +21,7 @@ inside the app's own frame.
 
 ### Not in v1
 
-far2l plugin compatibility, remote filesystems (NetRocks), macros,
+far2l plugin compatibility, remote filesystems other than SSH, macros,
 the Colorer engine (Neovim already does syntax).
 
 ## 2. Decisions
