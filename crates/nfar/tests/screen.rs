@@ -1070,7 +1070,7 @@ fn archives_open_like_folders() {
     app.send("\r");
     app.wait_gone("Archives can only be read");
     app.send(F5);
-    app.wait("Copy deep.txt");
+    app.wait("Copy \"deep.txt\"");
     app.send("\r");
     let copy = app.path("right/deep.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"from the deep\n"));
@@ -1133,7 +1133,7 @@ fn works_on_other_machines() {
     app.until("the edit to arrive", || fs::read(&remote).is_ok_and(|t| t == b"NOT far away\n"));
 
     app.send(F5);
-    app.wait("Copy remote.txt");
+    app.wait("Copy \"remote.txt\"");
     app.send("\r");
     let copy = app.path("right/remote.txt");
     app.until("the download", || fs::read(&copy).is_ok_and(|t| t == b"NOT far away\n"));
@@ -1148,7 +1148,7 @@ fn works_on_other_machines() {
     // And from here to there.
     app.send("\t\x1b[F");
     app.send(F6);
-    app.wait("move remote.txt");
+    app.wait("move \"remote.txt\"");
     app.send("\r");
     app.wait("already exists");
     app.send("\x1b");
