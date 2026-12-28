@@ -877,9 +877,11 @@ impl App {
             Command::Connect => self.ask_connect(side),
             Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
-                // On Windows, the root of the current drive or share.
-                let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
-                self.go(side, root.unwrap_or_default());
+                // On Windows, the root of the current drive or share. As far up as
+                // `..` goes: by text, another machine's path leads to nothing.
+                let dir = self.panels[index].dir.clone();
+                let up = std::iter::successors(Some(dir), |dir| elsewhere::parent(dir));
+                self.go(side, up.last().unwrap_or_default());
             }
             Command::GoHome => {
                 if let Some(home) = home() {

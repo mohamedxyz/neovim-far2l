@@ -1341,3 +1341,14 @@ fn a_new_file_is_only_made_on_this_computer() {
     app.wait_gone("folders on this computer");
     app.quit();
 }
+
+#[cfg(unix)]
+#[test]
+fn root_on_another_machine_is_its_own() {
+    let Some(mut app) = on_another_machine() else { return };
+    app.send("\x1c");
+    app.until("the root", || {
+        left_title(&app).trim_matches(['═', '╔', '╗', ' ']).ends_with("example")
+    });
+    app.quit();
+}
