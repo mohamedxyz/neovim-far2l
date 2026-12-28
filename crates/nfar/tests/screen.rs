@@ -1208,3 +1208,33 @@ fn undo_takes_back_only_what_it_showed() {
     app.wait_job();
     app.quit();
 }
+
+/// A late error must not answer the question of a running job with Cancel.
+#[cfg(unix)]
+#[test]
+fn a_late_error_leaves_the_job_waiting() {
+    let mut app = App::start_with(&[], |root| {
+        fs::write(root.join("right/a.txt"), "old\n").unwrap();
+    });
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("alpha");
+    app.send(
+        ":lua vim.defer_fn(function() (vim.uv or vim.loop).kill(vim.fn.getpid(), 9) end, 3000)\r",
+    );
+    app.send(F12);
+    app.wait("5Copy");
+    app.send(F5);
+    app.wait("Copy \"a.txt\"");
+    app.send("\r");
+    app.wait("already exists");
+    // The editor behind the panels dies now.
+    app.wait("Neovim stopped");
+    app.send("\r");
+    app.wait("already exists");
+    app.send("o");
+    let copy = app.path("right/a.txt");
+    app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
+    app.wait_job();
+    app.quit();
+}

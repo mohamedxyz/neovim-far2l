@@ -899,6 +899,12 @@ impl App {
     }
 
     fn error(&mut self, title: &str, message: impl std::fmt::Display) {
+        // A job takes a question that goes unanswered for Cancel: ask it again later.
+        if let Some(Overlay::Dialog(dialog, ask)) = self.overlay.take()
+            && matches!(ask, Ask::Conflict { .. } | Ask::ConflictName { .. } | Ask::JobError { .. })
+        {
+            self.job_question(*dialog, ask);
+        }
         let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
         self.ask(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
     }
