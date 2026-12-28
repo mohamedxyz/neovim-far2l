@@ -32,6 +32,30 @@ pub fn is_virtual(path: &Path) -> bool {
     !matches!(Place::of(path), Place::Local)
 }
 
+/// Whether what is at `path` is away, for whoever copies or deletes it: its
+/// folder is what tells. An archive file is a file like any other.
+pub fn is_virtual_item(path: &Path) -> bool {
+    !matches!(Place::of(path), Place::Local) && !is_archive_file(path)
+}
+
+/// Whether a destination is away. Only a separator at the end makes an
+/// archive file mean the inside of it.
+pub fn is_virtual_target(dest: &Path) -> bool {
+    // `Place` does not see an archive behind a separator.
+    let trimmed: PathBuf = dest.components().collect();
+    let slashed = dest.as_os_str().as_encoded_bytes().last().is_some_and(|&b| is_separator(b));
+    if slashed { is_virtual(&trimmed) } else { is_virtual_item(&trimmed) }
+}
+
+/// Whether `path` is an archive file itself, and not something in one.
+pub fn is_archive_file(path: &Path) -> bool {
+    matches!(Place::of(path), Place::Archive { inner, .. } if inner.is_empty())
+}
+
+fn is_separator(byte: u8) -> bool {
+    std::path::is_separator(char::from(byte))
+}
+
 /// Stops the job when told to. Dropping it does not.
 #[derive(Debug, Clone)]
 pub struct VfsJob {

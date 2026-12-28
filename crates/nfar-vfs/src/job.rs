@@ -175,6 +175,23 @@ fn open(vfs: &Vfs, dir: &Path) -> Opened {
     Ok((Side { files, kind, base }, inner))
 }
 
+/// The side of a destination. An archive file with no separator after it is a
+/// file in its folder, not a way into it.
+fn open_target(open: &impl Fn(&Path) -> Opened, dest: &Path, slashed: bool) -> Opened {
+    // `Place` does not see an archive behind a separator.
+    let trimmed: PathBuf = dest.components().collect();
+    let Place::Archive { inner, .. } = Place::of(&trimmed) else { return open(dest) };
+    if !slashed
+        && inner.is_empty()
+        && let (Some(dir), Some(name)) = (trimmed.parent(), trimmed.file_name())
+    {
+        let (side, inner) = open(dir)?;
+        let inner = side.join(&inner, name.as_encoded_bytes());
+        return Ok((side, inner));
+    }
+    open(&trimmed)
+}
+
 /// Whether both ends can be reached by one rename.
 fn one_machine(a: &Side, b: &Side) -> bool {
     a.kind == b.kind && (a.kind == SideKind::Disk || a.base == b.base)
@@ -301,9 +318,12 @@ impl Job {
         sources: Vec<PathBuf>,
         dest: &Path,
     ) -> Flow {
+        let bytes = dest.as_os_str().as_encoded_bytes();
+        // Telling a folder to be made, which only the typed text shows.
+        let slashed = bytes.ends_with(b"/") || cfg!(windows) && bytes.ends_with(b"\\");
         let (to, inner) = loop {
             self.check()?;
-            match open(dest) {
+            match open_target(open, dest, slashed) {
                 Ok(opened) => break opened,
                 Err(e) => {
                     if !self.error_at(dest.to_path_buf(), format!("{e:#}"))? {
@@ -312,9 +332,6 @@ impl Job {
                 }
             }
         };
-        let bytes = dest.as_os_str().as_encoded_bytes();
-        // Telling a folder to be made, which only the typed text shows.
-        let slashed = bytes.ends_with(b"/") || cfg!(windows) && bytes.ends_with(b"\\");
         // Several sources, or a slash, ask for a folder to be made.
         let folder = slashed || sources.len() > 1;
         for (from, sources) in self.open_all(open, sources)? {

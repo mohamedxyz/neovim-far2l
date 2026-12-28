@@ -580,3 +580,28 @@ fn names_windows_would_twist_are_known() {
         assert!(windows_name(good.as_bytes()), "{good}");
     }
 }
+
+/// Through the real `Vfs`, which decides for itself what is in an archive.
+fn real_run(request: JobRequest, conflicts: &[ConflictReply]) -> Report {
+    let (tx, rx) = mpsc::channel();
+    let _job = Vfs::default().start(request, tx);
+    finish(rx, conflicts, &[])
+}
+
+#[test]
+fn an_archive_file_as_a_destination_is_a_file_unless_a_slash_follows() {
+    let dir = TempDir::new().unwrap();
+    let (notes, zip) = (dir.path().join("notes"), dir.path().join("backup.zip"));
+    fs::write(&notes, "n").unwrap();
+    // An empty archive.
+    let empty = [&b"PK\x05\x06"[..], &[0; 18]].concat();
+    fs::write(&zip, &empty).unwrap();
+
+    let into = real_run(copy(&notes, zip.join("")), &[]);
+    assert_eq!(into.errors, [READ_ONLY]);
+    assert_eq!(fs::read(&zip).unwrap(), empty);
+
+    let over = real_run(copy(&notes, &zip), &[ConflictReply::Overwrite]);
+    assert_eq!((over.conflicts, over.errors.len()), (1, 0), "{over:?}");
+    assert_eq!(fs::read(&zip).unwrap(), b"n");
+}

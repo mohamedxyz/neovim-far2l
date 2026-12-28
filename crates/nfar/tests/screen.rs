@@ -18,6 +18,7 @@ const F6: &str = "\x1b[17~";
 const F7: &str = "\x1b[18~";
 const F9: &str = "\x1b[20~";
 const F10: &str = "\x1b[21~";
+const F8: &str = "\x1b[19~";
 const SHIFT_F8: &str = "\x1b[19;2~";
 const DOWN: &str = "\x1b[B";
 const INSERT: &str = "\x1b[2~";
@@ -1687,5 +1688,61 @@ fn keys_after_choosing_a_file_wait_for_it() {
     app.send(F2);
     app.send(F10);
     app.wait("5Copy");
+    app.quit();
+}
+
+/// Not a zip at all: an archive that is only moved about is never opened.
+const ZIP: &[u8] = b"PK\x03\x04 bytes that must arrive as they are \0\xff";
+
+fn with_archive(root: &Path) {
+    fs::write(root.join("left/z.zip"), ZIP).unwrap();
+}
+
+#[test]
+fn an_archive_file_is_moved_and_trashed_like_any_file() {
+    let mut app = App::start_with(&[], with_archive);
+    let (here, there) = (app.path("left/z.zip"), app.path("right/z.zip"));
+    app.wait("z.zip");
+    app.send("\x1b[F");
+    app.send(F6);
+    app.wait("Rename or move \"z.zip\"");
+    app.send("\r");
+    app.until("the move", || fs::read(&there).is_ok_and(|t| t == ZIP) && !here.exists());
+    app.wait_job();
+    app.send(CTRL_Z);
+    app.wait("Undo");
+    app.send("\r");
+    app.until("the way back", || here.exists() && !there.exists());
+    app.wait_job();
+
+    app.send("\x1b[F");
+    app.send(F8);
+    app.wait("to the trash");
+    app.send("\r");
+    app.until("the deletion", || !here.exists());
+    app.wait_job();
+    app.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_archive_file_goes_to_another_machine_whole() {
+    let mut there = false;
+    let mut app = App::start_with(&[], |root| {
+        there = ssh_server(root);
+        with_archive(root);
+    });
+    if !there {
+        return;
+    }
+    let far = app.path("far");
+    app.wait("z.zip");
+    app.send("\x1b[F");
+    app.send(F5);
+    app.wait("Copy \"z.zip\"");
+    app.send(&format!("ssh://box{}/\r", far.display()));
+    let copy = far.join("z.zip");
+    app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == ZIP));
+    app.wait_job();
     app.quit();
 }
