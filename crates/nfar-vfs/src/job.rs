@@ -4,6 +4,7 @@
 //! engine in `nfar-fs`. Data goes into a temporary file beside the target and
 //! is renamed into place when complete.
 
+mod records;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -14,7 +15,7 @@ use crate::place::Place;
 use nfar_core::{
     ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress, text::display_name,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -63,7 +64,7 @@ fn run_on(
         skip_all: false,
         ignore_errors: false,
         skipped: 0,
-        written: HashSet::new(),
+        written: HashMap::new(),
     };
     let spawned = thread::Builder::new()
         .name("nfar-vfs-job".into())
@@ -213,8 +214,8 @@ struct Job {
     skip_all: bool,
     ignore_errors: bool,
     skipped: u64,
-    /// Lowercased targets this job wrote, where names ignore case.
-    written: HashSet<String>,
+    /// What this job wrote on the target's side, by `loose` spelling.
+    written: HashMap<String, Vec<Vec<u8>>>,
 }
 
 enum Conflict {

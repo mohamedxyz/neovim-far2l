@@ -384,7 +384,7 @@ impl Job {
             self.scan(from, source, &mut inside, depth)?;
             match from.files.rename(source, target, false) {
                 Ok(()) => {
-                    self.record(to, target);
+                    self.record(target);
                     self.progress.files_done += inside.0;
                     self.progress.bytes_done = self.progress.bytes_done.saturating_add(inside.1);
                     return Ok(Some(true));
@@ -400,7 +400,7 @@ impl Job {
         };
         if absent {
             match to.files.make_dir(target) {
-                Ok(()) => {}
+                Ok(()) => self.record(target),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
                 Err(e) => return Err(fail(to, target, e)),
             }
@@ -483,7 +483,7 @@ impl Job {
         if mv && one_machine(from, to) {
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
-                    self.record(to, target);
+                    self.record(target);
                     self.progress.files_done += 1;
                     if item.kind == ItemKind::File {
                         self.progress.bytes_done =
@@ -517,7 +517,7 @@ impl Job {
             }
             Err(e) => return Err(fail(to, target, e)),
         }
-        self.record(to, target);
+        self.record(target);
         self.progress.files_done += 1;
         self.tick();
         if !mv {
@@ -600,21 +600,6 @@ impl Job {
             }
             return Ok(temp);
         }
-    }
-
-    fn record(&mut self, to: &Side, target: &[u8]) {
-        if cfg!(any(windows, target_os = "macos")) && to.disk() {
-            self.written.insert(to.shown(target).to_string_lossy().to_lowercase());
-        }
-    }
-
-    /// Whether this job wrote `target`, or a folder it is in.
-    fn wrote(&self, to: &Side, target: &[u8]) -> bool {
-        !self.written.is_empty()
-            && to
-                .shown(target)
-                .ancestors()
-                .any(|a| self.written.contains(&a.to_string_lossy().to_lowercase()))
     }
 }
 

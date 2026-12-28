@@ -1,5 +1,5 @@
 use super::*;
-use crate::files::{Disk, Item, NewFile};
+use crate::files::{Disk, Item, NewFile, join};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -236,6 +236,8 @@ impl World {
             ("ssh://o", memory(&self.other), SideKind::Machine),
             ("ssh://d", Arc::new(Disk), SideKind::Machine),
             ("arc:", memory(&self.archive), SideKind::Archive),
+            // The other machine again, with names that ignore case and form.
+            ("ssh://f", Arc::new(Folding(self.other.clone())), SideKind::Machine),
         ];
         let open = move |path: &Path| -> Opened {
             let text = path.to_str().unwrap();
@@ -700,4 +702,110 @@ fn a_source_that_cannot_be_told_from_the_target_is_kept() {
     assert_eq!(report.errors, [UNPROVEN]);
     assert_eq!(world.machine.data("/f"), b"data");
     assert_eq!(world.other.data("/f"), b"data");
+}
+
+/// A machine whose names ignore case and Unicode form, as on macOS, and keep
+/// the spelling they were first given.
+struct Folding(Arc<Memory>);
+
+impl Folding {
+    fn key(name: &[u8]) -> String {
+        String::from_utf8_lossy(name).to_lowercase().replace("e\u{301}", "\u{e9}")
+    }
+
+    /// The spelling already there, or the new one.
+    fn stored(&self, path: &[u8]) -> Vec<u8> {
+        let state = self.0.0.lock().unwrap();
+        let mut found = b"/".to_vec();
+        for name in path.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
+            let there = state.nodes.keys().find_map(|p| {
+                child(&found, p).filter(|c| Self::key(c) == Self::key(name)).map(<[u8]>::to_vec)
+            });
+            found = join(false, &found, &there.unwrap_or_else(|| name.to_vec()));
+        }
+        found
+    }
+}
+
+impl Files for Folding {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        self.0.list(&self.stored(dir))
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        self.0.stat(&self.stored(path))
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        self.0.read(&self.stored(path))
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.read_link(&self.stored(path))
+    }
+
+    fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
+        self.0.write(&self.stored(path), content, new)
+    }
+
+    fn make_dir(&self, path: &[u8]) -> io::Result<()> {
+        self.0.make_dir(&self.stored(path))
+    }
+
+    fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        self.0.remove(&self.stored(path), is_dir)
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
+        self.0.rename(&self.stored(from), &self.stored(to), replace)
+    }
+}
+
+const TWICE: &str = "two of the sources have this name; rename or skip one";
+
+#[test]
+fn names_that_a_target_takes_for_one_are_not_written_over_each_other() {
+    for (first, second) in [("Report", "report"), ("caf\u{e9}", "cafe\u{301}")] {
+        for inside in [false, true] {
+            let world = World::new(&[]);
+            // The two are either files, or folders with a file of one name.
+            let at = |name: &str| if inside { format!("d/{name}/x") } else { format!("d/{name}") };
+            for (path, text) in [(at("0"), "zero"), (at(second), "2nd"), (at(first), "1st")] {
+                let path = world.path(&path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            let there = format!("ssh://o/{}", at("0").trim_end_matches('x').trim_end_matches('0'));
+            world.run(copy(world.path(&at("0")), there), &[], &[]);
+            let report = world.run(
+                moving(world.path("d"), "ssh://f/"),
+                &[ConflictReply::OverwriteAll, ConflictReply::Overwrite],
+                &[],
+            );
+            assert_eq!(report.errors, [TWICE], "{first} {inside}: {report:?}");
+            let kept: Vec<String> = everything(&world.path("d"));
+            assert_eq!(kept.iter().filter(|k| k.contains('=')).count(), 1, "{kept:?}");
+            let far = world.other.paths();
+            let written =
+                far.iter().filter(|p| p.ends_with(&at(first)) || p.ends_with(&at(second)));
+            assert_eq!(written.count(), 1, "{far:?}");
+        }
+    }
+}
+
+#[test]
+fn names_that_differ_to_the_target_are_two_files() {
+    let world = World::new(&[]);
+    for name in ["Report", "report", "\u{e9}", "\u{fc}"] {
+        fs::create_dir_all(world.path("d").join(name)).unwrap();
+        fs::write(world.path("d").join(name).join("x"), name).unwrap();
+        let far = format!("/d/{name}");
+        world.machine.0.lock().unwrap().nodes.insert(far.clone().into(), Node::Folder);
+        world.machine.0.lock().unwrap().nodes.insert(format!("{far}/x").into(), file("old"));
+    }
+    world.machine.0.lock().unwrap().nodes.insert(b"/d".to_vec(), Node::Folder);
+    let report = world.run(copy(world.path("d"), "ssh://h/"), &[ConflictReply::OverwriteAll], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(world.machine.data("/d/report/x"), b"report");
+    assert_eq!(world.machine.data("/d/\u{fc}/x"), "\u{fc}".as_bytes());
 }
