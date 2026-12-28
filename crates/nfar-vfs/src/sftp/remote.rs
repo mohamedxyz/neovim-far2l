@@ -2,10 +2,11 @@
 
 use crate::files::{Files, Item, ItemKind, NewFile};
 use crate::sftp::conn::{Conn, FSYNC, POSIX_RENAME, Pending, Reply, printable};
+use crate::sftp::lock;
 use crate::sftp::wire::{self, Attrs, Packet};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Requests for one file's content that may be under way at once.
@@ -19,6 +20,22 @@ const STATUS_OK: u32 = 0;
 const STATUS_EOF: u32 = 1;
 
 pub struct Remote(pub Arc<Conn>);
+
+/// A file that was moved aside to make room for another, which did not get there.
+pub struct Stray {
+    name: Vec<u8>,
+    aside: Vec<u8>,
+    /// Where the other one was. It is not to be removed meanwhile.
+    new: Vec<u8>,
+}
+
+/// Those of one machine, kept from one connection to the next.
+pub type Strays = Arc<Mutex<Vec<Stray>>>;
+
+/// A whole path fit for the screen.
+fn shown(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).replace(char::is_control, "?")
+}
 
 /// The status in an answer as a result; end of file counts as a failure here.
 fn status(reply: &Reply) -> io::Result<()> {
@@ -242,6 +259,12 @@ impl Remote {
         })
     }
 
+    fn set_attrs(&self, path: &[u8], attrs: &Attrs) -> io::Result<()> {
+        done(self.conn().call(wire::SETSTAT, |p| {
+            p.string(path).attrs(attrs);
+        })?)
+    }
+
     fn plain_rename(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
         done(self.conn().call(wire::RENAME, |p| {
             p.string(from).string(to);
@@ -262,14 +285,47 @@ impl Remote {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let aside = [to, format!(".nfar-{}", now.as_nanos()).as_bytes()].concat();
-        self.plain_rename(to, &aside)?;
-        match self.plain_rename(from, to) {
-            Ok(()) => self.remove(&aside, false),
-            Err(e) => {
-                self.plain_rename(&aside, to)?;
-                Err(e)
-            }
+        if let Err(e) = self.plain_rename(to, &aside) {
+            // Without an answer it may have been done all the same.
+            return Err(if self.conn().alive() { e } else { self.strand(e, from, to, aside) });
         }
+        let Err(e) = self.plain_rename(from, to) else {
+            // The new file is in place, so a leftover is no failure.
+            let _ = self.remove(&aside, false);
+            return Ok(());
+        };
+        match self.plain_rename(&aside, to) {
+            Ok(()) => Err(e),
+            Err(_) => Err(self.strand(e, from, to, aside)),
+        }
+    }
+
+    /// Remember the file, to put it back later, and say where everything is.
+    pub fn strand(&self, error: io::Error, new: &[u8], name: &[u8], aside: Vec<u8>) -> io::Error {
+        let (old, to, from) = (shown(&aside), shown(name), shown(new));
+        let whereabouts = if self.conn().alive() {
+            format!("The old content of {to} is now in {old}, the new content in {from}.")
+        } else {
+            format!(
+                "The connection broke while {to} was being replaced. The old content is in \
+                 {old} or still under that name, the new content in {from} or already there."
+            )
+        };
+        let stray = Stray { name: name.to_vec(), aside, new: new.to_vec() };
+        lock(&self.0.strays).push(stray);
+        io::Error::new(error.kind(), format!("{error}. {whereabouts}"))
+    }
+
+    /// Give back their names to the files that are still aside, where nothing
+    /// else has taken the name.
+    pub fn put_back(&self) {
+        lock(&self.0.strays).retain(|stray| match self.attrs(wire::LSTAT, &stray.name) {
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => self
+                .plain_rename(&stray.aside, &stray.name)
+                .is_err_and(|e| e.kind() != ErrorKind::NotFound),
+            Err(_) => true,
+        });
     }
 }
 
@@ -376,6 +432,10 @@ impl Files for Remote {
     }
 
     fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        if lock(&self.0.strays).iter().any(|s| s.new == path) {
+            let why = "kept, as it holds the new content of a file that could not be replaced";
+            return Err(io::Error::other(why));
+        }
         let kind = if is_dir { wire::RMDIR } else { wire::REMOVE };
         done(self.conn().call(kind, |p| _ = p.string(path))?)
     }
@@ -394,6 +454,22 @@ impl Files for Remote {
         done(self.conn().call(wire::EXTENDED, |p| {
             p.string(POSIX_RENAME.as_bytes()).string(from).string(to);
         })?)
+    }
+
+    fn may_write(&self, path: &[u8]) -> io::Result<()> {
+        Handle::new(&self.0, wire::OPEN, |p| {
+            p.string(path).u32(wire::OPEN_WRITE).attrs(&Attrs::default());
+        })?
+        .close()
+    }
+
+    fn set_owner(&self, path: &[u8], like: &Item) -> io::Result<()> {
+        let (Ok(user), Ok(group)) = (like.owner.parse(), like.group.parse()) else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        self.set_attrs(path, &Attrs { owner: Some((user, group)), ..Attrs::default() })?;
+        // Changing the owner drops the set-id bits, so the mode comes after.
+        self.set_attrs(path, &Attrs { mode: like.mode, ..Attrs::default() })
     }
 }
 

@@ -444,3 +444,144 @@ fn a_slow_machine_keeps_only_its_own_waiting() {
     failure(&machines, "slow");
     assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
 }
+
+#[test]
+fn a_file_left_aside_is_put_back_on_the_next_connection() {
+    let Some(server) = Server::new() else { return };
+    let remote = server.remote();
+    let put = |name: &str, content: &str| fs::write(server.local(name), content).unwrap();
+    let get = |name: &str| fs::read_to_string(server.local(name)).ok();
+    put("conf.nfar-1", "old");
+    put("temp", "new");
+    // Not ours to move: nothing of this process's put it there.
+    put("other.nfar-1", "someone's");
+    remote.strand(
+        io::Error::other("lost"),
+        &server.path("temp"),
+        &server.path("conf"),
+        server.path("conf.nfar-1"),
+    );
+    assert!(remote.remove(&server.path("temp"), false).is_err());
+    server.files();
+    assert_eq!(get("conf").as_deref(), Some("old"));
+    assert_eq!((get("conf.nfar-1"), get("other")), (None, None));
+    assert_eq!(get("temp").as_deref(), Some("new"));
+    server.files().remove(&server.path("temp"), false).unwrap();
+
+    // A name that has been taken since is left alone.
+    put("conf.nfar-2", "older");
+    remote.strand(
+        io::Error::other("lost"),
+        &server.path("temp"),
+        &server.path("conf"),
+        server.path("conf.nfar-2"),
+    );
+    server.files();
+    assert_eq!(get("conf").as_deref(), Some("old"));
+    assert_eq!(get("conf.nfar-2").as_deref(), Some("older"));
+}
+
+/// Root may write anything and give files to anyone, so where the tests run as
+/// root the server runs as `nobody`, also in the group 4. `None` where that
+/// cannot be set up.
+fn server_of_a_plain_user() -> Option<(Server, bool)> {
+    let server = Server::new()?;
+    let root = fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    if root {
+        if !Path::new("/usr/bin/setpriv").exists() {
+            return None;
+        }
+        for (folder, mode) in [(server.root.clone(), 0o755), (server.local(""), 0o777)] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let script = format!(
+            "cd '{}' && exec setpriv --reuid=65534 --regid=65534 --groups=4 '{}'",
+            server.local("").display(),
+            server_program()?.display()
+        );
+        stand_in(&server.root, &script);
+    }
+    Some((server, root))
+}
+
+/// A file with these permissions, and as root this owner and group.
+fn owned(server: &Server, name: &str, mode: u32, owner: Option<(u32, u32)>) {
+    let path = server.local(name);
+    fs::write(&path, "old").unwrap();
+    if let Some((user, group)) = owner {
+        std::os::unix::fs::chown(&path, Some(user), Some(group)).unwrap();
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Save "new" over `name`, and say what is there then.
+fn save(server: &Server, name: &str) -> (anyhow::Result<bool>, String, u32, u32, u32) {
+    let edited = server.root.join("edited");
+    fs::write(&edited, "new").unwrap();
+    let result = crate::files::store(&*server.files(), &edited, &server.path(name), None);
+    let meta = fs::metadata(server.local(name)).unwrap();
+    let content = fs::read_to_string(server.local(name)).unwrap();
+    (result, content, meta.uid(), meta.gid(), meta.mode() & 0o7777)
+}
+
+/// Nothing but `name` is left where it was saved.
+fn alone(server: &Server) -> bool {
+    fs::read_dir(server.local("")).unwrap().count() == 1
+}
+
+#[test]
+fn a_file_that_may_not_be_written_is_not_replaced() {
+    let Some((server, root)) = server_of_a_plain_user() else { return };
+    owned(&server, "locked", 0o440, root.then_some((65534, 65534)));
+    let (result, content, ..) = save(&server, "locked");
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("cannot save over this file"), "{error}");
+    assert_eq!(content, "old");
+    assert!(alone(&server));
+}
+
+#[test]
+fn saving_keeps_the_owner_and_group() {
+    let Some(server) = Server::new() else { return };
+    // Only root can set up a file of somebody else's.
+    if fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0) {
+        owned(&server, "theirs", 0o2640, Some((33, 33)));
+        let (result, content, user, group, mode) = save(&server, "theirs");
+        assert!(result.unwrap());
+        assert_eq!((content.as_str(), user, group, mode), ("new", 33, 33, 0o2640));
+    }
+    let Some((server, true)) = server_of_a_plain_user() else { return };
+    owned(&server, "shared", 0o660, Some((65534, 4)));
+    let (result, content, user, group, mode) = save(&server, "shared");
+    assert!(result.unwrap());
+    assert_eq!((content.as_str(), user, group, mode), ("new", 65534, 4, 0o660));
+}
+
+#[test]
+fn an_owner_that_cannot_be_kept_is_asked_about() {
+    let Some((server, true)) = server_of_a_plain_user() else { return };
+    owned(&server, "roots", 0o666, Some((0, 0)));
+    let (result, content, user, group, _) = save(&server, "roots");
+    let error = result.unwrap_err();
+    assert!(error.downcast_ref::<crate::files::NewOwner>().is_some(), "{error:#}");
+    assert_eq!((content.as_str(), user, group), ("old", 0, 0));
+    assert!(alone(&server));
+}
+
+#[test]
+fn the_pool_lets_go_of_a_dead_connection() {
+    let Some(server) = Server::new() else { return };
+    let conn = server.machines.connection("box").unwrap();
+    let dead = Arc::downgrade(&conn);
+    let pid = server.lines("pids").remove(0);
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    let start = Instant::now();
+    while conn.alive() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(conn);
+    let fresh = server.machines.connection("box").unwrap();
+    assert!(fresh.alive());
+    assert!(dead.upgrade().is_none(), "something still holds the dead one");
+}
