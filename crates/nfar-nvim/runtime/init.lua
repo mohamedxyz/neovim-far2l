@@ -31,3 +31,12 @@ o.smartcase = true
 if vim.fn.has('clipboard') == 1 then
   o.clipboard = 'unnamedplus'
 end
+
+-- Built in from 0.11.
+if vim.fn.has('nvim-0.11') == 0 then
+  for lhs, command in pairs({ [']q'] = 'cnext', ['[q'] = 'cprevious' }) do
+    if vim.fn.maparg(lhs, 'n') == '' then
+      vim.keymap.set('n', lhs, ':<C-U>execute v:count1 . "' .. command .. '"<CR>')
+    end
+  end
+end

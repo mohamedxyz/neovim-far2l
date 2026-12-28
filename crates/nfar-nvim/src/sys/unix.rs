@@ -5,6 +5,7 @@ use rmpv::Value;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,11 @@ pub const LEAVING: &str = "nfar_leave";
 
 pub fn command(program: &Path, _path: Option<OsString>) -> io::Result<Command> {
     Ok(Command::new(program))
+}
+
+/// A file name as nvim gave it.
+pub fn os_string(bytes: Vec<u8>) -> OsString {
+    OsString::from_vec(bytes)
 }
 
 pub fn child_cwd(cwd: &Path) -> PathBuf {

@@ -1,6 +1,7 @@
 //! Runs a stock `nvim --embed` and turns what it draws into a `CellGrid`.
 
 mod keys;
+mod remote;
 mod rpc;
 mod runtime;
 mod screen;
@@ -93,6 +94,8 @@ pub struct Nvim {
     child: Arc<Mutex<sys::Process>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     size: (u16, u16),
+    /// Where relative file names are meant from.
+    cwd: PathBuf,
 }
 
 type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
@@ -109,7 +112,7 @@ fn command(
 ) -> std::io::Result<Command> {
     let mut cmd = sys::command(&options.program, path)?;
     cmd.arg("--embed");
-    for name in ["NVIM", "NVIM_LISTEN_ADDRESS", "VIMINIT", "EXINIT", "NFAR_VIEW"] {
+    for name in ["NVIM", "NVIM_LISTEN_ADDRESS", "VIMINIT", "EXINIT", "NFAR_VIEW", "NFAR_COMPARE"] {
         cmd.env_remove(name);
     }
     let bundled = options.config == NvimConfig::Bundled;
@@ -145,8 +148,12 @@ fn command(
     let cwd = sys::child_cwd(&options.cwd);
     if let Some(file) = &options.file {
         // A relative name must keep its meaning if nvim starts elsewhere.
-        let file = if cwd == options.cwd { file.clone() } else { options.cwd.join(file) };
-        cmd.arg("--").arg(file);
+        let meant = |f: &Path| if cwd == options.cwd { f.to_owned() } else { options.cwd.join(f) };
+        if let Some(older) = &options.compare_with {
+            cmd.env("NFAR_COMPARE", meant(older));
+            cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/compare.lua')"]);
+        }
+        cmd.arg("--").arg(meant(file));
     }
     for (name, value) in env {
         match value {
@@ -219,6 +226,7 @@ impl Nvim {
             child: Arc::new(Mutex::new(child)),
             stderr: Arc::default(),
             size: (width, height),
+            cwd: std::path::absolute(&options.cwd).unwrap_or_else(|_| options.cwd.clone()),
         };
 
         let tail = nvim.stderr.clone();
@@ -309,25 +317,6 @@ impl Nvim {
         lock(&self.screen).frame.clone()
     }
 
-    /// Open another file in this Neovim. A changed buffer stays, hidden or not.
-    /// Never blocks; whatever Neovim has to say about it, it says on its screen.
-    pub fn open(&mut self, _file: &Path, _start: StartAt) {}
-
-    /// The names of files with unsaved changes. `None` if Neovim is busy, such
-    /// as with a question on screen, and does not answer at once.
-    pub fn unsaved(&self) -> Option<Vec<String>> {
-        Some(Vec::new())
-    }
-
-    /// The file being edited, if it has a name and Neovim answers at once.
-    pub fn current_file(&self) -> Option<PathBuf> {
-        None
-    }
-
-    /// Fill the quickfix list, for `:cnext` and friends, with the `current`th
-    /// (from 0) selected. Does not move the cursor.
-    pub fn set_quickfix(&mut self, _title: &str, _items: &[QuickfixItem], _current: usize) {}
-
     pub fn status(&self) -> Status {
         lock(&self.status).clone()
     }
@@ -363,28 +352,6 @@ impl Nvim {
 
     pub fn paste(&mut self, text: &str) {
         self.rpc.send("nvim_paste", vec![text.into(), true.into(), (-1).into()]);
-    }
-
-    /// Any buffer with unsaved changes? Never blocks for long.
-    pub fn is_modified(&mut self) -> bool {
-        if self.status() != Status::Running {
-            return false;
-        }
-        let deadline = Instant::now() + PROBE;
-        // At a prompt nvim cannot run the query, so assume the worst.
-        match self.rpc.call("nvim_get_mode", vec![], PROBE) {
-            Ok(mode) if field(&mode, "blocking").and_then(Value::as_bool) == Some(false) => {}
-            _ => return true,
-        }
-        let lua = "for _, b in ipairs(vim.api.nvim_list_bufs()) do \
-                   if vim.bo[b].buflisted and vim.bo[b].modified then return true end end \
-                   return false";
-        let left = deadline.saturating_duration_since(Instant::now());
-        self.rpc
-            .call("nvim_exec_lua", vec![lua.into(), Value::Array(vec![])], left)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
     }
 }
 
