@@ -8,6 +8,8 @@ use super::{
 use crate::files::{Item, ItemKind, NewFile, is_plain_name, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -194,6 +196,27 @@ fn read_full(from: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+/// The permission bits that the umask leaves, learnt from a folder made under
+/// it: asking for the mask itself would change it for every thread.
+fn allowed() -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        static ALLOWED: OnceLock<u32> = OnceLock::new();
+        *ALLOWED.get_or_init(|| {
+            let made = tempfile::tempdir().and_then(|dir| {
+                let inner = dir.path().join("new");
+                std::fs::create_dir(&inner)?;
+                std::fs::metadata(inner)
+            });
+            // The usual mask, should that fail.
+            made.map_or(0o755, |meta| meta.permissions().mode() & 0o777)
+        })
+    }
+    #[cfg(not(unix))]
+    0o777
 }
 
 fn all_folders(folders: &[(Side, Vec<u8>)]) -> io::Result<()> {
@@ -419,9 +442,12 @@ impl Job {
 
     /// Permissions for the copy of something on the other side.
     fn mode_for(ends: Ends, item: &Item) -> Option<u32> {
-        // Set-id bits from elsewhere would mean somebody else's id here.
-        let foreign = !ends.from.disk() && ends.to.disk();
-        item.mode.map(|m| if foreign { m & 0o1777 } else { m })
+        if ends.from.disk() || !ends.to.disk() {
+            return item.mode;
+        }
+        // From elsewhere: set-id bits would mean somebody else's id here, and
+        // the rest is no more than a new file of this user would get.
+        item.mode.map(|m| m & (0o1000 | allowed()))
     }
 
     fn directory(

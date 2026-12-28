@@ -410,7 +410,9 @@ fn a_tree_comes_over_with_links_as_links_and_no_set_id() {
     assert_eq!(names(&d), ["link", "run", "sub", "sub/a"]);
     assert_eq!(fs::read_link(d.join("link")).unwrap(), Path::new("sub/a"));
     let mode = fs::metadata(d.join("run")).unwrap().permissions().mode();
-    assert_eq!(mode & 0o7777, 0o755);
+    // How much of 0o755 is left is up to the umask.
+    assert_eq!(mode & 0o7000, 0);
+    assert_eq!(mode & 0o700, 0o700);
     assert!(world.machine.has("/d/sub/a"));
 }
 
@@ -1071,4 +1073,19 @@ fn a_retry_opens_the_lost_connection_again_and_clears_up() {
         let expected: &[&str] = if answer == ErrorReply::Retry { &["/", "/a"] } else { &["/"] };
         assert_eq!(far.paths(), expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn what_comes_from_elsewhere_gets_no_more_than_the_umask_allows() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new(&[("/d", Node::Folder)]);
+    let open = Node::File(b"hi".to_vec(), 0o6777);
+    world.machine.0.lock().unwrap().nodes.insert(b"/d/open".to_vec(), open);
+    let mode = |n: &str| fs::metadata(world.path(n)).unwrap().permissions().mode() & 0o7777;
+    fs::create_dir(world.path("usual")).unwrap();
+    let report = world.run(copy("ssh://h/d", world.disk.path()), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    // The test's folder entries all say 0o755.
+    assert_eq!((mode("d/open"), mode("d")), (mode("usual"), mode("usual") & 0o755));
 }
