@@ -444,3 +444,39 @@ fn a_slow_machine_keeps_only_its_own_waiting() {
     failure(&machines, "slow");
     assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 2);
 }
+
+#[test]
+fn a_file_left_aside_is_put_back_on_the_next_connection() {
+    let Some(server) = Server::new() else { return };
+    let remote = server.remote();
+    let put = |name: &str, content: &str| fs::write(server.local(name), content).unwrap();
+    let get = |name: &str| fs::read_to_string(server.local(name)).ok();
+    put("conf.nfar-1", "old");
+    put("temp", "new");
+    // Not ours to move: nothing of this process's put it there.
+    put("other.nfar-1", "someone's");
+    remote.strand(
+        io::Error::other("lost"),
+        &server.path("temp"),
+        &server.path("conf"),
+        server.path("conf.nfar-1"),
+    );
+    assert!(remote.remove(&server.path("temp"), false).is_err());
+    server.files();
+    assert_eq!(get("conf").as_deref(), Some("old"));
+    assert_eq!((get("conf.nfar-1"), get("other")), (None, None));
+    assert_eq!(get("temp").as_deref(), Some("new"));
+    server.files().remove(&server.path("temp"), false).unwrap();
+
+    // A name that has been taken since is left alone.
+    put("conf.nfar-2", "older");
+    remote.strand(
+        io::Error::other("lost"),
+        &server.path("temp"),
+        &server.path("conf"),
+        server.path("conf.nfar-2"),
+    );
+    server.files();
+    assert_eq!(get("conf").as_deref(), Some("old"));
+    assert_eq!(get("conf.nfar-2").as_deref(), Some("older"));
+}

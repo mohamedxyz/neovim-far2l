@@ -36,6 +36,7 @@ struct Slot {
     state: Mutex<State>,
     /// How many attempts have ended.
     attempts: AtomicU64,
+    strays: remote::Strays,
 }
 
 #[derive(Default)]
@@ -62,7 +63,14 @@ impl Machines {
         target::address(target, &path)
     }
 
+    /// A live connection, after putting right what an earlier one left wrong.
     fn connection(&self, name: &str) -> Result<Arc<Conn>> {
+        let conn = self.pooled(name)?;
+        remote::Remote(conn.clone()).put_back();
+        Ok(conn)
+    }
+
+    fn pooled(&self, name: &str) -> Result<Arc<Conn>> {
         let target = Target::parse(name)?;
         // The map is let go of at once: a slow machine keeps only its own waiting.
         let slot = lock(&self.slots).entry(name.to_owned()).or_default().clone();
@@ -78,7 +86,7 @@ impl Machines {
             bail!("{failure}");
         }
         state.conn = None;
-        let opened = self.open(&target);
+        let opened = self.open(&target, slot.strays.clone());
         slot.attempts.fetch_add(1, Ordering::SeqCst);
         state.failure = opened.as_ref().err().map(|e| format!("{e:#}"));
         let conn = opened?;
@@ -86,7 +94,7 @@ impl Machines {
         Ok(conn)
     }
 
-    fn open(&self, target: &Target) -> Result<Arc<Conn>> {
+    fn open(&self, target: &Target, strays: remote::Strays) -> Result<Arc<Conn>> {
         let program = match &self.program {
             Some(program) => program.clone(),
             None => ssh::program().ok_or_else(|| anyhow!("there is no ssh program on the path"))?,
@@ -94,7 +102,9 @@ impl Machines {
         let silence = self.silence.unwrap_or(SILENCE);
         let child = ssh::spawn(&program, target)
             .with_context(|| format!("cannot run {}", program.display()))?;
-        Ok(Arc::new(Conn::open(child, target, silence)?))
+        let mut conn = Conn::open(child, target, silence)?;
+        conn.strays = strays;
+        Ok(Arc::new(conn))
     }
 }
 

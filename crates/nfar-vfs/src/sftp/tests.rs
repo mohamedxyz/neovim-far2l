@@ -317,5 +317,49 @@ fn more_data_than_asked_for() {
     assert_eq!(error.kind(), ErrorKind::InvalidData);
 }
 
+/// Serve a replace over an existing file without posix-rename: both files are
+/// there, and renames are answered by `codes` in turn until the server hangs up.
+fn replacing(codes: &'static [u32]) -> remote::Remote {
+    greeted(move |server| {
+        let mut codes = codes.iter();
+        while let Some((kind, rest)) = server.request() {
+            let id = Fields(&rest).u32().unwrap();
+            if kind == wire::LSTAT {
+                let mut packet = Packet::new(wire::ATTRS);
+                packet.u32(id).u32(0);
+                server.send(packet);
+            } else if kind == wire::RENAME {
+                let Some(&code) = codes.next() else { return };
+                server.status(id, code);
+            } else {
+                server.status(id, 0);
+            }
+        }
+    })
+}
+
+#[test]
+fn a_replace_that_goes_wrong_tells_where_everything_is() {
+    let failed = |codes| {
+        let remote = replacing(codes);
+        let error = remote.rename(b"/d/temp", b"/d/conf", true).unwrap_err().to_string();
+        (remote, error)
+    };
+    // Put back: nothing is out of place, and the temporary file may go.
+    let (remote, error) = failed(&[0, 4, 0]);
+    assert!(!error.contains("conf.nfar-"), "{error}");
+    remote.remove(b"/d/temp", false).unwrap();
+    // Neither in place nor put back.
+    let (remote, error) = failed(&[0, 4, 4]);
+    assert!(error.contains("/d/conf.nfar-") && error.contains("/d/temp"), "{error}");
+    let kept = remote.remove(b"/d/temp", false).unwrap_err();
+    assert!(kept.to_string().contains("new content"), "{kept}");
+    // The line drops at each step after the first request to move.
+    for codes in [&[][..], &[0], &[0, 4]] {
+        let (_, error) = failed(codes);
+        assert!(error.contains("/d/conf.nfar-") && error.contains("/d/temp"), "{codes:?}: {error}");
+    }
+}
+
 #[cfg(unix)]
 mod real;

@@ -2,6 +2,7 @@
 //! thread hands every answer to whoever asked.
 
 use crate::sftp::lock;
+use crate::sftp::remote::Strays;
 use crate::sftp::ssh;
 use crate::sftp::target::Target;
 use crate::sftp::wire::{self, Fields, Packet};
@@ -89,6 +90,8 @@ pub struct Conn {
     extensions: Vec<Vec<u8>>,
     pub read_chunk: u32,
     pub write_chunk: u32,
+    /// What earlier connections to this machine left aside, and this one may.
+    pub strays: Strays,
 }
 
 impl Conn {
@@ -129,6 +132,7 @@ impl Conn {
             extensions: Vec::new(),
             read_chunk: CHUNK,
             write_chunk: CHUNK,
+            strays: Strays::default(),
         };
 
         let mut hello = Packet::new(wire::INIT);
