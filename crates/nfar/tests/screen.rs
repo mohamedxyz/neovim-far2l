@@ -1415,3 +1415,48 @@ fn a_file_changed_there_is_not_overwritten_unasked() {
     app.wait_gone("Saving");
     app.quit();
 }
+
+/// Quit while an upload hangs; `meanwhile` is done to the server during the
+/// moment that nfar waits. Says where nfar says the copy is, and what is in it.
+#[cfg(unix)]
+fn quit_while_saving(meanwhile: Option<&str>) {
+    let Some(mut app) = on_another_machine() else { return };
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iMINE ");
+    app.wait("MINE far away");
+    app.send("\x1b:w\r");
+    server(&app, "-STOP");
+    app.send(F10);
+    app.wait("Saving");
+    app.send(F10);
+    app.wait("still being saved");
+    app.send("y");
+    if let Some(signal) = meanwhile {
+        std::thread::sleep(Duration::from_secs(1));
+        server(&app, signal);
+    }
+    app.wait("What you wrote is");
+    app.until("nfar to quit", || app.text().contains("/remote-") && app.text().contains(".txt"));
+    let text = app.text();
+    let copy = text.split_whitespace().find(|w| w.starts_with('/') && w.contains("/remote-"));
+    let copy = PathBuf::from(copy.unwrap());
+    assert_eq!(fs::read(&copy).unwrap(), b"MINE far away\n");
+    if meanwhile.is_none() {
+        server(&app, "-KILL");
+    }
+    fs::remove_file(copy).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_says_where_an_unsent_edit_is() {
+    quit_while_saving(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_says_where_an_edit_that_failed_to_arrive_is() {
+    quit_while_saving(Some("-KILL"));
+}

@@ -91,7 +91,7 @@ impl App {
     /// An edited copy goes back to where it came from, unless the file there is
     /// no longer as it was `seen`. The copy stays until it is known to have arrived.
     pub(super) fn store(&mut self, copy: PathBuf, path: PathBuf, seen: Option<Stamp>) {
-        self.storing.push(path.clone());
+        self.storing.push((path.clone(), copy.clone()));
         self.away(move |vfs| {
             let result = vfs.store(&copy, &path, seen);
             Report::Stored { path, copy, result }
@@ -135,7 +135,7 @@ impl App {
                 }
             }
             Report::Stored { path, copy, result } => {
-                if let Some(at) = self.storing.iter().position(|p| *p == path) {
+                if let Some(at) = self.storing.iter().position(|s| s.1 == copy) {
                     self.storing.remove(at);
                 }
                 match result {
@@ -148,7 +148,8 @@ impl App {
                     Err(e) => {
                         let (name, copy) = (display_name(path.as_os_str()), copy.display());
                         let lines = format!("{name}\n{e:#}\nWhat you wrote is still in\n{copy}");
-                        self.error("Cannot save the file", lines);
+                        let ask = Ask::Unsent(lines.clone());
+                        self.error_with("Cannot save the file", lines, ask);
                     }
                 }
             }

@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 const BIG_FILE: u64 = 64 << 20;
 /// How long quitting waits for a cancelled job to tidy up after itself.
 const JOB_GRACE: Duration = Duration::from_secs(5);
+/// How long quitting waits for an edited file to reach the other machine.
+const SAVE_GRACE: Duration = Duration::from_secs(5);
 /// How many new names the question before renaming lists.
 const RENAMES_SHOWN: usize = 12;
 /// A folder one stays in this long counts as visited, even without doing anything.
@@ -103,6 +105,8 @@ enum Ask {
     Group {
         select: bool,
     },
+    /// An upload failed; the message says where the edited copy is.
+    Unsent(String),
     /// A remote file that is not as it was, and the edited `copy` of it.
     Changed {
         path: PathBuf,
@@ -191,9 +195,10 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
-    /// Files on their way here, and those on their way back.
+    /// Files on their way here.
     fetching: usize,
-    storing: Vec<PathBuf>,
+    /// Edited files on their way back, and the local copy of each.
+    storing: Vec<(PathBuf, PathBuf)>,
     /// Copies that other programs were given.
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
@@ -314,15 +319,59 @@ impl App {
                 }
             }
         }
+        let mut trouble = self.unseen();
         self.stop_jobs();
-        let mut trouble = self.remember().err().map(|e| format!("cannot save the history: {e:#}"));
+        self.finish_saving();
+        trouble.extend(self.unseen());
+        for (path, copy) in &self.storing {
+            let name = display_name(path.as_os_str());
+            let copy = copy.display();
+            trouble.push(format!("{name} was still being saved. What you wrote is in\n{copy}"));
+        }
+        trouble.extend(self.remember().err().map(|e| format!("cannot save the history: {e:#}")));
         if let Some(file) = &self.config.cd_file {
             let dir = self.panel().dir.as_os_str().as_encoded_bytes();
             if let Err(e) = std::fs::write(file, dir) {
-                trouble = Some(format!("cannot write {}: {e}", file.display()));
+                trouble.push(format!("cannot write {}: {e}", file.display()));
             }
         }
-        Ok(trouble)
+        Ok((!trouble.is_empty()).then(|| trouble.join("\n")))
+    }
+
+    /// Give uploads that are under way a moment to end.
+    fn finish_saving(&mut self) {
+        let deadline = Instant::now() + SAVE_GRACE;
+        while !self.storing.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(left) {
+                Ok(AppEvent::Elsewhere(report @ elsewhere::Report::Stored { .. })) => {
+                    self.report(report)
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Where the edited copies are that the user has not been told about yet.
+    fn unseen(&mut self) -> Vec<String> {
+        let shown = match self.overlay.take() {
+            Some(Overlay::Dialog(_, ask)) => Some(ask),
+            _ => None,
+        };
+        let waiting = self.waiting.drain(..).map(|(_, ask)| ask);
+        let said = |ask| match ask {
+            Ask::Unsent(message) => Some(message),
+            Ask::Changed { path, copy } => {
+                let name = display_name(path.as_os_str());
+                let copy = copy.display();
+                Some(format!(
+                    "{name} changed there and was not saved. What you wrote is in\n{copy}"
+                ))
+            }
+            _ => None,
+        };
+        shown.into_iter().chain(waiting).filter_map(said).collect()
     }
 
     /// Save folders, bookmarks and commands for the next run.
@@ -370,8 +419,12 @@ impl App {
         while let Ok(event) =
             self.inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            if matches!(event, AppEvent::Job(JobEvent::Done { .. })) {
-                return;
+            match event {
+                AppEvent::Job(JobEvent::Done { .. }) => return,
+                AppEvent::Elsewhere(report @ elsewhere::Report::Stored { .. }) => {
+                    self.report(report)
+                }
+                _ => {}
             }
         }
     }
@@ -909,8 +962,13 @@ impl App {
 
     /// Errors take their turn: they never replace what is open, or each other.
     fn error(&mut self, title: &str, message: impl std::fmt::Display) {
+        self.error_with(title, message, Ask::Info);
+    }
+
+    /// An error that is remembered as `ask` until it has been read.
+    fn error_with(&mut self, title: &str, message: impl std::fmt::Display, ask: Ask) {
         let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
-        self.ask_when_free(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
+        self.ask_when_free(Dialog::message(title, &lines, &["OK"], true), ask);
     }
 
     /// Ask at once, or else when the user is done with what is in the way.
@@ -930,7 +988,7 @@ impl App {
 
     fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
         match ask {
-            Ask::Info => {}
+            Ask::Info | Ask::Unsent(_) => {}
             Ask::Quit(yes) => self.quit = matches!(answer, Some((button, _)) if button == yes),
             Ask::MakeFolder => {
                 let Some((0, name)) = answer else { return };
