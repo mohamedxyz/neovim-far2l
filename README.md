@@ -138,7 +138,8 @@ read and copied from, not changed.
 `~/.ssh/config`. nfar runs your own `ssh`, so your keys and settings apply. It can't
 ask for passwords: use a key or an agent, and accept a new machine's key once by
 running `ssh host` in the shell. Files edited there are sent back when you close the
-editor. There is no trash and no undo on another machine.
+editor; if one has changed there in the meantime, nfar asks first. There is no trash
+and no undo on another machine, and `F8` there deletes for good.
 
 ## Settings
 
