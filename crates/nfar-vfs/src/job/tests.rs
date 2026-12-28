@@ -318,6 +318,9 @@ impl World {
             ("ssh://o", memory(&self.other), SideKind::Machine),
             ("ssh://d", Arc::new(Disk), SideKind::Machine),
             ("arc:", memory(&self.archive), SideKind::Archive),
+            // The machine again, listing no names that begin with a dot.
+            ("ssh://dot", Arc::new(HidesDots(self.machine.clone())), SideKind::Machine),
+            ("ssh://me@dot", Arc::new(HidesDots(self.machine.clone())), SideKind::Machine),
             // The other machine again, with names that ignore case and form.
             ("ssh://f", Arc::new(Folding(self.other.clone())), SideKind::Machine),
         ];
@@ -1306,4 +1309,76 @@ fn a_swap_higher_up_is_seen_before_anything_below_is_deleted() {
         assert_eq!(report.errors.first().map(String::as_str), Some(SWAPPED), "{report:?}");
         assert_eq!(world.machine.data("/keep/sub/f"), b"precious");
     }
+}
+
+/// A server which leaves names with a dot out of its listings, though it
+/// answers for them when asked.
+struct HidesDots(Arc<Memory>);
+
+impl Files for HidesDots {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        let mut items = self.0.list(dir)?;
+        items.retain(|item| !item.name.starts_with(b"."));
+        Ok(items)
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        self.0.stat(path)
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        self.0.read(path)
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.read_link(path)
+    }
+
+    fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
+        self.0.write(path, content, new)
+    }
+
+    fn make_dir(&self, path: &[u8]) -> io::Result<()> {
+        self.0.make_dir(path)
+    }
+
+    fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        self.0.remove(path, is_dir)
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
+        self.0.rename(from, to, replace)
+    }
+}
+
+#[test]
+fn where_the_marker_cannot_be_looked_for_nothing_is_moved_between_folders() {
+    // Only folders, so that no file's own test would save them.
+    let nodes = [
+        ("/p", Node::Folder),
+        ("/p/d", Node::Folder),
+        ("/p/d/e", Node::Folder),
+        ("/p/d/e/last", Node::Folder),
+    ];
+    let world = World::new(&nodes);
+    let before = world.machine.paths();
+    // Onto itself, into itself, and somewhere that is in fact elsewhere.
+    for dest in ["ssh://me@dot/p", "ssh://me@dot/p/d/e", "ssh://me@dot/q"] {
+        world.machine.make_dir(b"/q").unwrap();
+        let report = world.run(moving("ssh://dot/p/d", dest), &[], &[]);
+        assert_eq!(report.errors, [UNSEEN], "{dest}");
+        world.machine.remove(b"/q", true).unwrap();
+        assert_eq!(world.machine.paths(), before, "{dest}");
+    }
+
+    // A copy goes ahead where the names say that it is elsewhere.
+    for dest in ["ssh://me@dot/p", "ssh://me@dot/p/d/e"] {
+        let report = world.run(copy("ssh://dot/p/d", dest), &[], &[]);
+        assert_eq!(report.errors, [INTO_ITSELF], "{dest}");
+        assert_eq!(world.machine.paths(), before, "{dest}");
+    }
+    world.machine.make_dir(b"/q").unwrap();
+    let report = world.run(copy("ssh://dot/p/d", "ssh://me@dot/q"), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(world.machine.has("/q/d/e/last"));
 }

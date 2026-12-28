@@ -2,7 +2,7 @@
 
 use super::{
     CHANGED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY, READ_ONLY_SOURCE,
-    SAME_FILE, Side, SideKind, UNPROVEN, may_create, one_machine, printable, still_folder,
+    SAME_FILE, Side, SideKind, UNPROVEN, UNSEEN, may_create, one_machine, printable, still_folder,
 };
 use crate::files::{Item, ItemKind, NewFile, is_plain_name, temp_beside};
 use std::fs::File;
@@ -569,6 +569,20 @@ impl Job {
             return match e.kind() {
                 ErrorKind::PermissionDenied if !mv && !absent => Ok(false),
                 _ => Err(fail(to, target, e)),
+            };
+        }
+        // Not finding it below the source means nothing if the server leaves it
+        // out of listings, as some do with names that begin with a dot.
+        let listed = to.files.list(target).map_err(|e| fail(to, target, e))?;
+        if !listed.iter().any(|item| item.name == to.name(&probe.path)) {
+            if mv {
+                return Err(fail(from, source, UNSEEN));
+            }
+            // Then only the names can tell, as far as they can.
+            return if within(from, &real(to, target), &real(from, &self.top)) {
+                Err(fail(from, source, INTO_ITSELF))
+            } else {
+                Ok(true)
             };
         }
         self.check()?;

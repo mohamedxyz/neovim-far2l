@@ -34,6 +34,8 @@ const NO_TRASH: &str = "There is no trash here. Delete for good instead.";
 const SAME_FILE: &str = "source and target are the same file";
 const INTO_ITSELF: &str = "cannot copy or move a directory into itself";
 const UNPROVEN: &str = "cannot tell whether this is also the new file, so it was kept";
+const UNSEEN: &str =
+    "cannot tell whether the destination is inside the source, so nothing was moved";
 const CHANGED: &str = "source changed while being moved; it was kept";
 const SWAPPED: &str = "the folder was replaced while the job was in it";
 /// Deeper than any real tree; a lying server could otherwise go on for ever.
