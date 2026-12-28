@@ -8,8 +8,10 @@ use nfar_nvim::QuickfixItem;
 use nfar_state::{Place, PlaceKind};
 use nfar_ui::{Field, Form, FormResult, PickResult, Picker};
 
-/// The longest that choosing a file waits for the ranking.
+/// The longest that choosing a file waits for the whole tree to be ranked.
 const CATCH_UP: Duration = Duration::from_millis(500);
+/// And for there to be anything at all to choose.
+const FIRST_FIND: Duration = Duration::from_secs(3);
 const FIND_KEYS: &str = "Enter goes there, F3 views, F4 edits";
 const SEARCH_KEYS: &str = "Enter edits, F3 views, Tab goes there";
 const FOLDER_KEYS: &str = "Enter goes there, Shift+Del forgets";
@@ -216,21 +218,34 @@ impl App {
     }
 
     /// People type a name and press Enter in one go. Let the list catch up, so
-    /// that they get what they typed and not what was on top before.
-    fn catch_up(&mut self) {
+    /// that they get what they typed and not what was on top before. False if
+    /// the list is still for other letters, and nothing in it may be chosen.
+    fn catch_up(&mut self) -> bool {
         let Some(Overlay::Picker(picker, Pick::Files { finder, .. })) = &self.overlay else {
-            return;
+            return true;
         };
-        let deadline = Instant::now() + CATCH_UP;
-        while finder.results().query != picker.text() && Instant::now() < deadline {
+        let started = Instant::now();
+        let ranked = loop {
+            let found = finder.results();
+            let ranked = found.query == picker.text();
+            // Until the tree is read, a better match may still turn up.
+            if ranked && found.done {
+                break true;
+            }
+            let worth_waiting = !ranked || found.hits.is_empty();
+            if started.elapsed() >= if worth_waiting { FIRST_FIND } else { CATCH_UP } {
+                break ranked;
+            }
             std::thread::sleep(Duration::from_millis(5));
-        }
+        };
         self.refresh_picker();
+        ranked
     }
 
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::F(3 | 4)) {
-            self.catch_up();
+        if matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::F(3 | 4)) && !self.catch_up()
+        {
+            return;
         }
         let Some(Overlay::Picker(mut picker, pick)) = self.overlay.take() else { return };
         let wish = match (key.code, &pick) {
@@ -315,8 +330,12 @@ impl App {
                         self.open_editor(path, wish == Wish::View, StartAt::Top)
                     }
                 }
-                if self.editor.is_some() {
-                    self.results = Some((picker, Pick::Changes { root, all, shown }));
+                let list = Some((picker, Pick::Changes { root, all, shown }));
+                match &mut self.comparing {
+                    // Kept until there is something to show.
+                    Some(comparing) if self.editor.is_none() => comparing.list = list,
+                    _ if self.editor.is_some() => self.results = list,
+                    _ => {}
                 }
             }
             Pick::Files { root, hits, .. } => {

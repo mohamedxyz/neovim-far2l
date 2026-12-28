@@ -4,7 +4,12 @@ use super::*;
 
 impl App {
     pub(super) fn user_menu(&mut self) {
-        let project = match ProjectMenu::find(&self.panel().dir) {
+        // The path of a folder elsewhere would be read as one from our own folder.
+        let found = match self.is_elsewhere(self.active) {
+            true => Ok(None),
+            false => ProjectMenu::find(&self.panel().dir),
+        };
+        let project = match found {
             Ok(project) => project,
             Err(e) => return self.error("Bad project menu", format!("{e:#}")),
         };
@@ -62,9 +67,10 @@ impl App {
     /// `root` is the project's folder, for its own commands.
     pub(super) fn run_menu_item(&mut self, item: &MenuItem, root: Option<&Path>) {
         let panel = self.panel();
+        let targets = panel.targets();
         let files: Vec<PathBuf> =
-            panel.targets().iter().filter_map(|p| p.file_name()).map(PathBuf::from).collect();
-        let name = panel.current().map(|e| PathBuf::from(&e.name)).unwrap_or_default();
+            targets.iter().filter_map(|p| p.file_name()).map(argument).collect();
+        let name = panel.current().map(|e| argument(&e.name)).unwrap_or_default();
         let other = &self.panels[self.active.other().index()].dir;
         let files: Option<Vec<String>> = files.iter().map(|f| self.quoted(f)).collect();
         let values = (|| {
@@ -81,6 +87,12 @@ impl App {
             None => self.error("Cannot run", "A file name is not valid UTF-8."),
         }
     }
+}
+
+/// A file name as a command takes it: one that starts with `-` must not be read
+/// as an option.
+fn argument(name: &OsStr) -> PathBuf {
+    if name.as_encoded_bytes().starts_with(b"-") { Path::new(".").join(name) } else { name.into() }
 }
 
 /// Replace placeholders in one pass, so a file named `{dir}` stays itself.

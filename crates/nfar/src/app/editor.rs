@@ -3,6 +3,8 @@
 use super::*;
 use nfar_fs::Renames;
 use nfar_nvim::QuickfixItem;
+use nfar_ui::Picker;
+use nfar_vfs::Stamp;
 use tempfile::TempPath;
 
 pub(super) struct Editor {
@@ -27,6 +29,8 @@ pub(super) enum Purpose {
         copy: TempPath,
         origin: PathBuf,
         was: Vec<u8>,
+        /// The original, as it was when the copy was made.
+        seen: Option<Stamp>,
     },
     Compare {
         _older: TempPath,
@@ -37,6 +41,15 @@ pub(super) enum Purpose {
         before: Vec<OsString>,
         list: TempPath,
     },
+}
+
+/// A comparison that waits for Git.
+pub(super) struct Comparing {
+    path: PathBuf,
+    /// The panel's folder when it was asked for.
+    from: PathBuf,
+    /// The list it was picked from, to go back to.
+    pub list: Option<(Box<Picker>, find::Pick)>,
 }
 
 /// What to open, beyond the file itself.
@@ -66,7 +79,7 @@ impl App {
         let path = self.panel().dir.join(&entry.name);
         if self.is_elsewhere(self.active) {
             // What is there now is the old text, which would be saved over the new.
-            if !view && self.storing.contains(&path) {
+            if !view && self.storing.iter().any(|s| s.0 == path) {
                 let why = "This file is still being saved. Try again when that is done.";
                 return self.error("Cannot edit yet", why);
             }
@@ -129,13 +142,13 @@ impl App {
         self.start_editor(path, how);
     }
 
-    pub(super) fn edit_copy(&mut self, copy: TempPath, origin: PathBuf) {
+    pub(super) fn edit_copy(&mut self, copy: TempPath, origin: PathBuf, seen: Option<Stamp>) {
         let was = match std::fs::read(&copy) {
             Ok(was) => was,
             Err(e) => return self.error("Cannot read the copy", e),
         };
         let path = copy.to_path_buf();
-        let purpose = Purpose::Remote { copy, origin, was };
+        let purpose = Purpose::Remote { copy, origin, was, seen };
         let how = Opening { view_only: false, start: StartAt::Top, compare_with: None, purpose };
         self.start_editor(path, how);
     }
@@ -156,10 +169,32 @@ impl App {
         if self.only_here("Cannot compare") {
             return;
         }
-        let older = match nfar_git::last_committed(&path) {
-            Ok(older) => older,
-            Err(e) => return self.error("Cannot compare", format!("{e:#}")),
-        };
+        let from = self.panel().dir.clone();
+        self.comparing = Some(Comparing { path: path.clone(), from, list: None });
+        self.fetching += 1;
+        self.away(move |_| {
+            let older = nfar_git::last_committed(&path);
+            elsewhere::Report::Committed { path, older }
+        });
+    }
+
+    /// Git has answered.
+    pub(super) fn compared(&mut self, path: PathBuf, older: anyhow::Result<Vec<u8>>) {
+        // Another file may have been asked for since.
+        let Some(asked) = self.comparing.take_if(|c| c.path == path) else { return };
+        if self.moved_on(Some(&asked.from)) {
+            return;
+        }
+        match older {
+            Ok(older) => self.show_compared(path, &older),
+            Err(e) => self.error("Cannot compare", format!("{e:#}")),
+        }
+        if self.editor.is_some() {
+            self.results = asked.list;
+        }
+    }
+
+    fn show_compared(&mut self, path: PathBuf, older: &[u8]) {
         // The ending tells Neovim how to colour it.
         let suffix = path.extension().map_or(OsString::new(), |e| {
             let mut suffix = OsString::from(".");
@@ -168,9 +203,9 @@ impl App {
         });
         let suffix = suffix.to_string_lossy();
         if !path.exists() {
-            return self.view_text("deleted-", &suffix, &older, StartAt::Top);
+            return self.view_text("deleted-", &suffix, older, StartAt::Top);
         }
-        match temporary("last-commit-", &suffix, &older) {
+        match temporary("last-commit-", &suffix, older) {
             Ok(file) => {
                 let how = Opening {
                     view_only: false,
@@ -249,6 +284,10 @@ impl App {
     }
 
     fn back_from_editor(&mut self, file: Option<&Path>) {
+        // First, so that an error from rereading waits behind the list.
+        if let Some((picker, pick)) = self.results.take() {
+            self.overlay = Some(Overlay::Picker(picker, pick));
+        }
         self.reread(Side::Left);
         self.reread(Side::Right);
         if let Some(name) =
@@ -256,9 +295,6 @@ impl App {
         {
             let rows = self.rows(self.active);
             self.panel_mut().cursor_to(name, rows);
-        }
-        if let Some((picker, pick)) = self.results.take() {
-            self.overlay = Some(Overlay::Picker(picker, pick));
         }
     }
 
@@ -269,10 +305,10 @@ impl App {
             self.back_from_editor(editor.file.as_deref());
             match (status, editor.purpose) {
                 // Also after a crash: what was saved until then counts.
-                (_, Purpose::Remote { copy, origin, was })
+                (_, Purpose::Remote { copy, origin, was, seen })
                     if std::fs::read(&copy).is_ok_and(|now| now != was) =>
                 {
-                    self.store(copy, origin)
+                    self.store(keep(copy), origin, seen)
                 }
                 (Status::Failed(message), _) => self.error("Neovim stopped", message),
                 (_, Purpose::Names { dir, before, list }) => self.names_edited(dir, before, list),
@@ -368,13 +404,13 @@ impl App {
                 }
                 let title = format!("Rename {}", renames.len());
                 let dialog = Dialog::message(&title, &lines, &["&Rename", "&Cancel"], false);
-                self.ask(dialog, Ask::Rename { dir, renames });
+                self.ask_when_free(dialog, Ask::Rename { dir, renames });
             }
             Err(e) => {
                 let lines: Vec<String> = format!("{e:#}").lines().map(Into::into).collect();
                 let buttons = ["&Edit again", "&Cancel"];
                 let dialog = Dialog::message("Cannot rename", &lines, &buttons, true);
-                self.ask(dialog, Ask::EditNames { dir, before, after });
+                self.ask_when_free(dialog, Ask::EditNames { dir, before, after });
             }
         }
     }
@@ -390,7 +426,7 @@ impl App {
 
     pub(super) fn rename_many(&mut self, dir: PathBuf, renames: Renames) {
         if self.apply_renames(&dir, &renames) {
-            self.done(undo::Step::Renamed(dir, renames));
+            self.done(undo::Step::renamed(dir, renames));
         }
     }
 
@@ -409,6 +445,16 @@ impl App {
         }
         result.is_ok()
     }
+}
+
+/// Stop the file from being removed, and say where it is.
+fn keep(copy: TempPath) -> PathBuf {
+    copy.keep().unwrap_or_else(|e| {
+        // Could not be marked to stay: never drop it, which would remove it.
+        let path = e.path.to_path_buf();
+        std::mem::forget(e.path);
+        path
+    })
 }
 
 fn ended(editor: &Editor) -> Option<Status> {

@@ -2,16 +2,39 @@
 //! long as a network does, so it happens on threads that report back.
 
 use super::*;
-use nfar_vfs::{Place, Vfs};
+use nfar_vfs::{Place, Stamp, Vfs};
 use tempfile::TempPath;
 
 /// How the work on such a folder ended.
 pub(super) enum Report {
-    Listed { side: Side, dir: PathBuf, entries: Result<Vec<nfar_core::FileEntry>> },
-    Connected { side: Side, home: Result<PathBuf> },
-    Fetched { path: PathBuf, want: Want, copy: Result<TempPath> },
-    Stored { path: PathBuf, copy: TempPath, result: Result<()> },
-    MadeFolder { side: Side, result: Result<()> },
+    Listed {
+        side: Side,
+        dir: PathBuf,
+        entries: Result<Vec<nfar_core::FileEntry>>,
+    },
+    Connected {
+        side: Side,
+        home: Result<PathBuf>,
+    },
+    Fetched {
+        path: PathBuf,
+        want: Want,
+        copy: Result<(TempPath, Option<Stamp>)>,
+    },
+    Stored {
+        path: PathBuf,
+        copy: PathBuf,
+        result: Result<bool>,
+    },
+    MadeFolder {
+        side: Side,
+        result: Result<()>,
+    },
+    /// What Git has of a file, to compare it with. Slow disks make Git slow too.
+    Committed {
+        path: PathBuf,
+        older: Result<Vec<u8>>,
+    },
 }
 
 /// What a file is brought here for.
@@ -48,7 +71,7 @@ impl App {
         elsewhere
     }
 
-    fn away(&mut self, work: impl FnOnce(&Vfs) -> Report + Send + 'static) {
+    pub(super) fn away(&mut self, work: impl FnOnce(&Vfs) -> Report + Send + 'static) {
         let (vfs, events) = (self.vfs.clone(), self.events.clone());
         let started = std::thread::Builder::new().name("elsewhere".into()).spawn(move || {
             let _ = events.send(AppEvent::Elsewhere(work(&vfs)));
@@ -88,11 +111,12 @@ impl App {
         });
     }
 
-    /// An edited copy goes back to where it came from.
-    pub(super) fn store(&mut self, copy: TempPath, path: PathBuf) {
-        self.storing.push(path.clone());
+    /// An edited copy goes back to where it came from, unless the file there is
+    /// no longer as it was `seen`. The copy stays until it is known to have arrived.
+    pub(super) fn store(&mut self, copy: PathBuf, path: PathBuf, seen: Option<Stamp>) {
+        self.storing.push((path.clone(), copy.clone()));
         self.away(move |vfs| {
-            let result = vfs.store(&copy, &path);
+            let result = vfs.store(&copy, &path, seen);
             Report::Stored { path, copy, result }
         });
     }
@@ -129,25 +153,26 @@ impl App {
             Report::Fetched { path, want, copy } => {
                 self.fetching -= 1;
                 match copy {
-                    Ok(copy) => self.fetched(path, want, copy),
+                    Ok((copy, seen)) => self.fetched(path, want, copy, seen),
                     Err(e) => self.error("Cannot read the file", format!("{e:#}")),
                 }
             }
             Report::Stored { path, copy, result } => {
-                if let Some(at) = self.storing.iter().position(|p| *p == path) {
+                if let Some(at) = self.storing.iter().position(|s| s.1 == copy) {
                     self.storing.remove(at);
                 }
                 match result {
-                    Ok(()) => self.reread(self.active),
+                    Ok(true) => {
+                        let _ = std::fs::remove_file(copy);
+                        self.reread(self.active);
+                    }
+                    Ok(false) => self.ask_overwrite(copy, path),
                     // The work of the user must not vanish with the copy.
                     Err(e) => {
-                        let kept = match copy.keep() {
-                            Ok(kept) => kept.display().to_string(),
-                            Err(e) => e.to_string(),
-                        };
-                        let name = display_name(path.as_os_str());
-                        let lines = format!("{name}\n{e:#}\nWhat you wrote is still in\n{kept}");
-                        self.error("Cannot save the file", lines);
+                        let (name, copy) = (display_name(path.as_os_str()), copy.display());
+                        let lines = format!("{name}\n{e:#}\nWhat you wrote is still in\n{copy}");
+                        let ask = Ask::Unsent(lines.clone());
+                        self.error_with("Cannot save the file", lines, ask);
                     }
                 }
             }
@@ -155,32 +180,51 @@ impl App {
                 Ok(()) => self.reread(side),
                 Err(e) => self.error("Cannot make the folder", format!("{e:#}")),
             },
+            Report::Committed { path, older } => {
+                self.fetching -= 1;
+                self.compared(path, older);
+            }
         }
     }
 
-    fn fetched(&mut self, path: PathBuf, want: Want, copy: TempPath) {
+    fn ask_overwrite(&mut self, copy: PathBuf, path: PathBuf) {
+        let lines = [
+            display_name(path.as_os_str()),
+            "It was changed on the other machine while you edited it,".into(),
+            "or is no longer there.".into(),
+        ];
+        let buttons = ["&Keep my copy", "&Overwrite"];
+        let dialog = Dialog::message("Not saved", &lines, &buttons, true);
+        self.ask_when_free(dialog, Ask::Changed { path, copy });
+    }
+
+    fn fetched(&mut self, path: PathBuf, want: Want, copy: TempPath, seen: Option<Stamp>) {
         if want == Want::OpenWithSystem {
             self.open_with_system(copy.to_path_buf());
             // The program may read it at any time until we are gone.
             self.lent.push(copy);
             return;
         }
-        // Something else has come up, or the user has gone elsewhere, while it was
-        // on its way. An editor now would take keys meant for something else.
-        if self.editor.is_some()
-            || self.overlay.is_some()
-            || self.visible == [false; 2]
-            || self.job.as_ref().is_some_and(|job| !job.background)
-            || path.parent() != Some(&self.panel().dir)
-        {
+        if self.moved_on(path.parent()) {
             return;
         }
         let read_only = matches!(Place::of(&path), Place::Archive { .. });
         if want == Want::View || read_only {
             self.view_copy(copy);
         } else {
-            self.edit_copy(copy, path);
+            self.edit_copy(copy, path, seen);
         }
+    }
+
+    /// Whether something else has come up, or the user has left `dir`, while a
+    /// file from there was on its way. An editor now would take keys meant for
+    /// something else.
+    pub(super) fn moved_on(&self, dir: Option<&Path>) -> bool {
+        self.editor.is_some()
+            || self.overlay.is_some()
+            || self.visible == [false; 2]
+            || self.job.as_ref().is_some_and(|job| !job.background)
+            || dir != Some(&self.panel().dir)
     }
 
     /// Delete for good, as there is no trash there.

@@ -86,6 +86,13 @@ impl App {
         if ssh.exists() {
             command.env("NFAR_SSH", ssh);
         }
+        // Programs that stand in for the real ones.
+        let stand_ins = root.path().join("bin");
+        if stand_ins.exists() {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let both = std::iter::once(stand_ins).chain(std::env::split_paths(&path));
+            command.env("PATH", std::env::join_paths(both).unwrap());
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         let child = pty.slave.spawn_command(command).unwrap();
@@ -1215,6 +1222,19 @@ fn undo_takes_back_only_what_it_showed() {
     app.quit();
 }
 
+/// The editor behind the panels, told to die in a moment.
+#[cfg(unix)]
+fn editor_that_will_die(app: &mut App) {
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("alpha");
+    app.send(
+        ":lua vim.defer_fn(function() (vim.uv or vim.loop).kill(vim.fn.getpid(), 9) end, 2000)\r",
+    );
+    app.send(F12);
+    app.wait("5Copy");
+}
+
 /// A late error must not answer the question of a running job with Cancel.
 #[cfg(unix)]
 #[test]
@@ -1222,26 +1242,37 @@ fn a_late_error_leaves_the_job_waiting() {
     let mut app = App::start_with(&[], |root| {
         fs::write(root.join("right/a.txt"), "old\n").unwrap();
     });
-    app.send(DOWN);
-    app.send(F4);
-    app.wait("alpha");
-    app.send(
-        ":lua vim.defer_fn(function() (vim.uv or vim.loop).kill(vim.fn.getpid(), 9) end, 3000)\r",
-    );
-    app.send(F12);
-    app.wait("5Copy");
+    editor_that_will_die(&mut app);
     app.send(F5);
     app.wait("Copy \"a.txt\"");
     app.send("\r");
     app.wait("already exists");
-    // The editor behind the panels dies now.
-    app.wait("Neovim stopped");
-    app.send("\r");
-    app.wait("already exists");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(app.text().contains("already exists"), "{}", app.text());
     app.send("o");
     let copy = app.path("right/a.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
+    app.wait("Neovim stopped");
+    app.send("\r");
     app.wait_job();
+    app.quit();
+}
+
+/// What is being typed stays on screen; the error has its turn afterwards.
+#[cfg(unix)]
+#[test]
+fn a_late_error_waits_for_what_is_being_typed() {
+    let mut app = App::start(&[]);
+    editor_that_will_die(&mut app);
+    app.send(F7);
+    app.wait("Create the folder");
+    app.send("ma");
+    std::thread::sleep(Duration::from_secs(3));
+    app.send("de\r");
+    app.until("the folder", || app.path("left/made").is_dir());
+    app.wait("Neovim stopped");
+    app.send("\r");
+    app.wait_gone("Neovim stopped");
     app.quit();
 }
 
@@ -1325,6 +1356,7 @@ fn a_late_file_does_not_open_once_the_user_moved_on() {
     app.send(F4);
     app.wait("Reading");
     app.send("\t");
+    app.wait("right$");
     server(&app, "-CONT");
     app.wait_gone("Reading");
     std::thread::sleep(Duration::from_millis(500));
@@ -1353,5 +1385,292 @@ fn root_on_another_machine_is_its_own() {
     app.until("the root", || {
         left_title(&app).trim_matches(['═', '╔', '╗', ' ']).ends_with("example")
     });
+    app.quit();
+}
+
+/// Edit `far/remote.txt` while someone else writes to it, then close the editor.
+#[cfg(unix)]
+fn edit_while_it_changes_there(app: &mut App, was: &str, theirs: &str) {
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait(was);
+    app.send("iMINE ");
+    app.wait(&format!("MINE {was}"));
+    fs::write(app.path("far/remote.txt"), theirs).unwrap();
+    app.send(F2);
+    app.send(F10);
+    app.wait("changed on the other machine");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_changed_there_is_not_overwritten_unasked() {
+    let Some(mut app) = on_another_machine() else { return };
+    edit_while_it_changes_there(&mut app, "far away", "theirs, and longer\n");
+    // Enter keeps both.
+    app.send("\r");
+    app.wait("What you wrote is in");
+    let far = app.path("far/remote.txt");
+    assert_eq!(fs::read(&far).unwrap(), b"theirs, and longer\n");
+    let text = app.text();
+    let copy = text.split_whitespace().find(|w| w.starts_with('/') && w.ends_with(".txt")).unwrap();
+    assert_eq!(fs::read(copy).unwrap(), b"MINE far away\n");
+    fs::remove_file(copy).unwrap();
+    app.send("\r");
+    app.wait_gone("What you wrote is in");
+
+    edit_while_it_changes_there(&mut app, "theirs, and longer", "a third text\n");
+    app.send("o");
+    app.until("the edit to arrive", || fs::read(&far).is_ok_and(|t| t.starts_with(b"MINE ")));
+    app.wait_gone("Saving");
+    app.quit();
+}
+
+/// Quit while an upload hangs; `meanwhile` is done to the server during the
+/// moment that nfar waits. Says where nfar says the copy is, and what is in it.
+#[cfg(unix)]
+fn quit_while_saving(meanwhile: Option<&str>) {
+    let Some(mut app) = on_another_machine() else { return };
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iMINE ");
+    app.wait("MINE far away");
+    app.send("\x1b:w\r");
+    server(&app, "-STOP");
+    app.send(F10);
+    app.wait("Saving");
+    app.send(F10);
+    app.wait("still being saved");
+    app.send("y");
+    if let Some(signal) = meanwhile {
+        std::thread::sleep(Duration::from_secs(1));
+        server(&app, signal);
+    }
+    app.wait("What you wrote is");
+    app.until("nfar to quit", || app.text().contains("/remote-") && app.text().contains(".txt"));
+    let text = app.text();
+    let copy = text.split_whitespace().find(|w| w.starts_with('/') && w.contains("/remote-"));
+    let copy = PathBuf::from(copy.unwrap());
+    assert_eq!(fs::read(&copy).unwrap(), b"MINE far away\n");
+    if meanwhile.is_none() {
+        server(&app, "-KILL");
+    }
+    fs::remove_file(copy).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_says_where_an_unsent_edit_is() {
+    quit_while_saving(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_says_where_an_edit_that_failed_to_arrive_is() {
+    quit_while_saving(Some("-KILL"));
+}
+
+/// A `git` that does not answer for a committed file while `hold` exists.
+#[cfg(unix)]
+fn slow_git(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    repository(root);
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|p| p.is_file()).unwrap();
+    let (real, hold) = (real.display(), root.join("hold"));
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *ls-tree*) while [ -e '{}' ]; do sleep 0.05; done;; esac\n\
+         exec '{real}' \"$@\"\n",
+        hold.display()
+    );
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::write(root.join("bin/git"), script).unwrap();
+    fs::set_permissions(root.join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&hold, "").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_git_does_not_freeze_comparing() {
+    let mut app = App::start_with(&[], slow_git);
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(ALT_D);
+    app.wait("Reading");
+    app.send("still here");
+    app.wait("still here");
+    fs::remove_file(app.path("hold")).unwrap();
+    app.wait("alpha");
+    app.send(F10);
+    app.wait("5Copy");
+
+    // Not once the user has gone to the other panel.
+    fs::write(app.path("hold"), "").unwrap();
+    app.send(ALT_D);
+    app.wait("Reading");
+    app.send("\t");
+    app.wait("right$");
+    fs::remove_file(app.path("hold")).unwrap();
+    app.wait_gone("Reading");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(app.text().contains("5Copy"), "{}", app.text());
+    app.quit();
+}
+
+/// Move a.txt from the left panel to the right one.
+fn move_a_across(app: &mut App) {
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(F6);
+    app.wait("Rename or move \"a.txt\"");
+    app.send("\r");
+    let there = app.path("right/a.txt");
+    app.until("the move", || there.exists());
+    app.wait_job();
+}
+
+fn undo(app: &mut App) {
+    app.send(CTRL_Z);
+    app.wait("Undo");
+    app.send("\r");
+}
+
+#[test]
+fn undo_leaves_alone_what_is_not_what_was_moved() {
+    let mut app = App::start(&[]);
+    move_a_across(&mut app);
+    // Another file now has its name.
+    let there = app.path("right/a.txt");
+    fs::write(app.path("other"), "someone else's").unwrap();
+    fs::rename(app.path("other"), &there).unwrap();
+    undo(&mut app);
+    app.wait("not what was moved");
+    app.send("\r");
+    app.wait_gone("not what was moved");
+    assert_eq!(fs::read(&there).unwrap(), b"someone else's");
+    assert!(!app.path("left/a.txt").exists());
+    app.quit();
+}
+
+#[test]
+fn an_undo_that_fails_can_be_tried_again() {
+    let mut app = App::start(&[]);
+    move_a_across(&mut app);
+    let (here, there) = (app.path("left/a.txt"), app.path("right/a.txt"));
+    // In the way.
+    fs::write(&here, "new").unwrap();
+    undo(&mut app);
+    app.wait("already exists");
+    app.send("s");
+    app.wait_gone("already exists");
+    app.wait_job();
+    fs::remove_file(&here).unwrap();
+    undo(&mut app);
+    app.until("the way back", || here.exists() && !there.exists());
+    app.wait_job();
+
+    // The same for a rename.
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(SHIFT_F6);
+    app.wait_gone("5Copy");
+    app.wait("a.txt");
+    app.send(":%s/^a/c/\r");
+    app.wait("c.txt");
+    app.send(F2);
+    app.send(F10);
+    app.wait("Rename 1");
+    app.send("\r");
+    let renamed = app.path("left/c.txt");
+    app.until("the new name", || renamed.exists());
+    app.wait_gone("Rename 1");
+    fs::write(&here, "new").unwrap();
+    undo(&mut app);
+    app.wait("Cannot rename");
+    app.send("\r");
+    app.wait_gone("Cannot rename");
+    fs::remove_file(&here).unwrap();
+    undo(&mut app);
+    app.until("the old name", || here.exists() && !renamed.exists());
+    app.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_like_an_option_is_not_taken_for_one() {
+    let menu = "[[menu]]\ntitle = \"Copy\"\ncommand = \"cp {name} one && cat {files} > all\"\n";
+    let mut app = App::start_with(&[], |root| {
+        settings(menu)(root);
+        fs::write(root.join("left/-n"), "dashed\n").unwrap();
+    });
+    app.send(DOWN);
+    app.send(F2);
+    app.wait("Copy");
+    app.send("\r");
+    let (one, all) = (app.path("left/one"), app.path("left/all"));
+    app.until("both", || [&one, &all].iter().all(|p| fs::read(p).is_ok_and(|t| t == b"dashed\n")));
+}
+
+#[test]
+fn a_folder_that_goes_while_a_name_is_typed_is_still_the_one_meant() {
+    let mut app = App::start_with(&[], |root| fs::create_dir(root.join("left/sub")).unwrap());
+    let sub = app.path("left/sub");
+    for (key, asked) in [(F7, "Create the folder"), ("\x1b[1;2S", "File to edit")] {
+        app.send("\x1b[H");
+        app.send(DOWN);
+        app.send("\r");
+        app.until("inside", || left_title(&app).contains("sub"));
+        app.send(key);
+        app.wait(asked);
+        fs::remove_dir_all(&sub).unwrap();
+        app.until("the panel to leave", || !left_title(&app).contains("sub"));
+        app.send("new\r");
+        if key == F7 {
+            app.until("the folder", || sub.join("new").is_dir());
+            assert!(!app.path("left/new").exists());
+            fs::remove_dir(sub.join("new")).unwrap();
+            app.send("\x1b[H");
+            app.send("\x12");
+        } else {
+            // Neovim names what it edits at the top.
+            app.wait("sub/new");
+            app.send(F10);
+            app.wait("5Copy");
+        }
+    }
+    app.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn another_machine_has_no_project_menu() {
+    let Some(mut app) = on_another_machine() else { return };
+    // In the folder nfar was started from, which is not the one on screen.
+    let menu = "[[menu]]\ntitle = \"Here\"\ncommand = \"true\"\n";
+    fs::write(app.path(".nfar.toml"), menu).unwrap();
+    app.send(F2);
+    app.wait("The menu is empty");
+    app.send("\r");
+    app.wait_gone("The menu is empty");
+    app.quit();
+}
+
+#[test]
+fn a_file_typed_before_the_tree_is_read_is_still_found() {
+    let mut app = App::start_with(&[], |root| {
+        project(root);
+        // Enough that reading is still under way when Enter is pressed.
+        for folder in 0..300 {
+            let dir = root.join(format!("left/many/{folder}"));
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..100 {
+                fs::write(dir.join(format!("{file}.dat")), "").unwrap();
+            }
+        }
+    });
+    // All at once, before anything has been found.
+    app.send(&format!("{CTRL_P}enroom\r"));
+    app.until("the folder", || left_title(&app).contains("deep"));
     app.quit();
 }

@@ -42,6 +42,19 @@ pub struct NewFile {
     pub modified: Option<SystemTime>,
 }
 
+/// What a file looked like when it was read, to tell whether it has changed since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(item: &Item) -> Self {
+        Stamp { size: item.size, modified: item.modified }
+    }
+}
+
 /// Paths are bytes with `/` between names, as in `Place`; for the local disk
 /// they are the disk's own. Names come from strangers: whoever joins one to a
 /// local path must check it first.
@@ -455,10 +468,12 @@ fn temp_parts(name: &str) -> (String, String) {
     (format!("{stem}-"), ending)
 }
 
-/// `path` is only for the name.
-pub fn fetch(files: &dyn Files, inner: &[u8], path: &Path) -> Result<TempPath> {
+/// `path` is only for the name. The stamp is taken before the content is read, so
+/// that a change meanwhile shows.
+pub fn fetch(files: &dyn Files, inner: &[u8], path: &Path) -> Result<(TempPath, Option<Stamp>)> {
     let context = || format!("cannot read {}", path.display());
     let (inner, found) = behind_links(files, inner).with_context(context)?;
+    let stamp = found.as_ref().map(Stamp::of);
     if found.is_some_and(|f| matches!(f.kind, ItemKind::Folder | ItemKind::Other)) {
         bail!("{} is not a file", path.display());
     }
@@ -471,7 +486,16 @@ pub fn fetch(files: &dyn Files, inner: &[u8], path: &Path) -> Result<TempPath> {
         .context("cannot make a temporary file")?;
     let mut content = files.read(&inner).with_context(context)?;
     io::copy(&mut content, &mut copy).with_context(context)?;
-    Ok(copy.into_temp_path())
+    Ok((copy.into_temp_path(), stamp))
+}
+
+/// Whether `path` is still as it was `seen`.
+fn unchanged(files: &dyn Files, path: &[u8], seen: Stamp) -> io::Result<bool> {
+    match files.stat(path) {
+        Ok(item) => Ok(Stamp::of(&item) == seen),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// A drive or a share. Paths in archives and on other machines never look so.
@@ -526,11 +550,16 @@ pub fn temp_beside(disk: bool, target: &[u8]) -> Vec<u8> {
     join(disk, parent(disk, target), name.as_bytes())
 }
 
-pub fn store(files: &dyn Files, local: &Path, inner: &[u8]) -> Result<()> {
+/// Replace `inner` with the content of `local`. With `seen`, only if the file is
+/// still as it was then; false says that it is not, and nothing has been written.
+pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>) -> Result<bool> {
     let (target, old) = behind_links(files, inner).context("cannot save")?;
     let kind = old.as_ref().map(|o| o.kind);
     if matches!(kind, Some(ItemKind::Folder | ItemKind::Other)) {
         bail!("cannot save over something that is not a file");
+    }
+    if seen.is_some_and(|seen| old.as_ref().map(Stamp::of) != Some(seen)) {
+        return Ok(false);
     }
     let new = NewFile { mode: old.and_then(|o| o.mode), modified: None };
     let temp = loop {
@@ -546,11 +575,16 @@ pub fn store(files: &dyn Files, local: &Path, inner: &[u8]) -> Result<()> {
             }
         }
     };
-    if let Err(e) = files.rename(&temp, &target, true) {
+    // The upload can take long, so look once more before replacing.
+    let replaced = match seen.map(|seen| unchanged(files, &target, seen)) {
+        Some(Ok(false)) => Ok(false),
+        Some(Err(e)) => Err(e),
+        _ => files.rename(&temp, &target, true).map(|()| true),
+    };
+    if !matches!(replaced, Ok(true)) {
         let _ = files.remove(&temp, false);
-        return Err(e).context("cannot save");
     }
-    Ok(())
+    replaced.context("cannot save")
 }
 
 #[cfg(test)]

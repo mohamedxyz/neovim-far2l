@@ -48,6 +48,8 @@ use std::time::{Duration, Instant};
 const BIG_FILE: u64 = 64 << 20;
 /// How long quitting waits for a cancelled job to tidy up after itself.
 const JOB_GRACE: Duration = Duration::from_secs(5);
+/// How long quitting waits for an edited file to reach the other machine.
+const SAVE_GRACE: Duration = Duration::from_secs(5);
 /// How many new names the question before renaming lists.
 const RENAMES_SHOWN: usize = 12;
 /// A folder one stays in this long counts as visited, even without doing anything.
@@ -78,8 +80,9 @@ enum Ask {
     Info,
     /// The button that means yes.
     Quit(usize),
-    MakeFolder,
-    EditNew,
+    /// Both with the folder shown when they were asked, which the name is from.
+    MakeFolder(PathBuf),
+    EditNew(PathBuf),
     Transfer {
         sources: Vec<PathBuf>,
         dest: PathBuf,
@@ -102,6 +105,13 @@ enum Ask {
     },
     Group {
         select: bool,
+    },
+    /// An upload failed; the message says where the edited copy is.
+    Unsent(String),
+    /// A remote file that is not as it was, and the edited `copy` of it.
+    Changed {
+        path: PathBuf,
+        copy: PathBuf,
     },
     /// With the number of steps made when it was shown.
     Undo(u64),
@@ -173,6 +183,8 @@ pub struct App {
     results: Option<(Box<Picker>, find::Pick)>,
     history_pos: usize,
     overlay: Option<Overlay>,
+    /// Errors and questions that came while the user was busy with something.
+    waiting: VecDeque<(Dialog, Ask)>,
     job: Option<Job>,
     /// Jobs that start when the running one is done.
     queue: VecDeque<JobRequest>,
@@ -184,13 +196,17 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
-    /// Files on their way here, and those on their way back.
+    comparing: Option<editor::Comparing>,
+    /// Files on their way here.
     fetching: usize,
-    storing: Vec<PathBuf>,
+    /// Edited files on their way back, and the local copy of each.
+    storing: Vec<(PathBuf, PathBuf)>,
     /// Copies that other programs were given.
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
     steps: Vec<undo::Step>,
+    /// What the jobs that take something back have set out to restore.
+    undoing: VecDeque<Vec<undo::Moved>>,
     /// How many steps there have ever been.
     stepped: u64,
     shell: Option<Shell>,
@@ -246,6 +262,7 @@ impl App {
             search_form: Default::default(),
             results: None,
             overlay: None,
+            waiting: VecDeque::new(),
             job: None,
             queue: VecDeque::new(),
             editor: None,
@@ -254,10 +271,12 @@ impl App {
             quick: None,
             vfs: Vfs::default(),
             awaited: [None, None],
+            comparing: None,
             fetching: 0,
             storing: Vec::new(),
             lent: Vec::new(),
             steps: Vec::new(),
+            undoing: VecDeque::new(),
             stepped: 0,
             shell: None,
             command_started: None,
@@ -280,6 +299,7 @@ impl App {
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
         while !self.quit {
             self.poll_children();
+            self.ask_waiting();
             self.ask_job_question();
             self.update_quick_view();
             self.draw(terminal)?;
@@ -305,15 +325,59 @@ impl App {
                 }
             }
         }
+        let mut trouble = self.unseen();
         self.stop_jobs();
-        let mut trouble = self.remember().err().map(|e| format!("cannot save the history: {e:#}"));
+        self.finish_saving();
+        trouble.extend(self.unseen());
+        for (path, copy) in &self.storing {
+            let name = display_name(path.as_os_str());
+            let copy = copy.display();
+            trouble.push(format!("{name} was still being saved.\nWhat you wrote is in\n{copy}"));
+        }
+        trouble.extend(self.remember().err().map(|e| format!("cannot save the history: {e:#}")));
         if let Some(file) = &self.config.cd_file {
             let dir = self.panel().dir.as_os_str().as_encoded_bytes();
             if let Err(e) = std::fs::write(file, dir) {
-                trouble = Some(format!("cannot write {}: {e}", file.display()));
+                trouble.push(format!("cannot write {}: {e}", file.display()));
             }
         }
-        Ok(trouble)
+        Ok((!trouble.is_empty()).then(|| trouble.join("\n")))
+    }
+
+    /// Give uploads that are under way a moment to end.
+    fn finish_saving(&mut self) {
+        let deadline = Instant::now() + SAVE_GRACE;
+        while !self.storing.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(left) {
+                Ok(AppEvent::Elsewhere(report @ elsewhere::Report::Stored { .. })) => {
+                    self.report(report)
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Where the edited copies are that the user has not been told about yet.
+    fn unseen(&mut self) -> Vec<String> {
+        let shown = match self.overlay.take() {
+            Some(Overlay::Dialog(_, ask)) => Some(ask),
+            _ => None,
+        };
+        let waiting = self.waiting.drain(..).map(|(_, ask)| ask);
+        let said = |ask| match ask {
+            Ask::Unsent(message) => Some(message),
+            Ask::Changed { path, copy } => {
+                let name = display_name(path.as_os_str());
+                let copy = copy.display();
+                Some(format!(
+                    "{name} changed there and was not saved.\nWhat you wrote is in\n{copy}"
+                ))
+            }
+            _ => None,
+        };
+        shown.into_iter().chain(waiting).filter_map(said).collect()
     }
 
     /// Save folders, bookmarks and commands for the next run.
@@ -361,8 +425,12 @@ impl App {
         while let Ok(event) =
             self.inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            if matches!(event, AppEvent::Job(JobEvent::Done { .. })) {
-                return;
+            match event {
+                AppEvent::Job(JobEvent::Done { .. }) => return,
+                AppEvent::Elsewhere(report @ elsewhere::Report::Stored { .. }) => {
+                    self.report(report)
+                }
+                _ => {}
             }
         }
     }
@@ -384,9 +452,7 @@ impl App {
             AppEvent::OpenFailed(path, why) => {
                 let name = path.file_name().map(display_name).unwrap_or_default();
                 let hint = "F3 and F4 open it in Neovim.";
-                if self.overlay.is_none() && self.editor.is_none() {
-                    self.error("Cannot open", format!("{name}\n{why}\n{hint}"));
-                }
+                self.error("Cannot open", format!("{name}\n{why}\n{hint}"));
             }
             AppEvent::Changed(dir) => {
                 if self.job.as_ref().is_none_or(|j| j.background) {
@@ -773,8 +839,10 @@ impl App {
             Command::UserMenu => self.user_menu(),
             Command::View => self.open_current(true),
             Command::Edit => self.open_current(false),
-            Command::EditNew => self
-                .ask(Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]), Ask::EditNew),
+            Command::EditNew => {
+                let dialog = Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]);
+                self.ask(dialog, Ask::EditNew(self.panel().dir.clone()));
+            }
             Command::Open => {
                 if let Some(entry) = self.panel().current() {
                     let path = self.panel().dir.join(&entry.name);
@@ -789,7 +857,7 @@ impl App {
             Command::Move => self.ask_transfer(true),
             Command::MakeFolder => self.ask(
                 Dialog::input("Make folder", "Create the folder", "", &["OK", "Cancel"]),
-                Ask::MakeFolder,
+                Ask::MakeFolder(self.panel().dir.clone()),
             ),
             Command::Delete => self.ask_delete(false),
             Command::Wipe => self.ask_delete(true),
@@ -900,31 +968,46 @@ impl App {
         self.ask(Dialog::message(title, &lines, &["OK"], false), Ask::Info);
     }
 
+    /// Errors take their turn: they never replace what is open, or each other.
     fn error(&mut self, title: &str, message: impl std::fmt::Display) {
-        // A job takes a question that goes unanswered for Cancel: ask it again later.
-        if let Some(Overlay::Dialog(dialog, ask)) = self.overlay.take()
-            && matches!(ask, Ask::Conflict { .. } | Ask::ConflictName { .. } | Ask::JobError { .. })
-        {
-            self.job_question(*dialog, ask);
-        }
+        self.error_with(title, message, Ask::Info);
+    }
+
+    /// An error that is remembered as `ask` until it has been read.
+    fn error_with(&mut self, title: &str, message: impl std::fmt::Display, ask: Ask) {
         let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
-        self.ask(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
+        self.ask_when_free(Dialog::message(title, &lines, &["OK"], true), ask);
+    }
+
+    /// Ask at once, or else when the user is done with what is in the way.
+    fn ask_when_free(&mut self, dialog: Dialog, ask: Ask) {
+        self.waiting.push_back((dialog, ask));
+        self.ask_waiting();
+    }
+
+    fn ask_waiting(&mut self) {
+        if self.overlay.is_none()
+            && self.editor.is_none()
+            && let Some((dialog, ask)) = self.waiting.pop_front()
+        {
+            self.ask(dialog, ask);
+        }
     }
 
     fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
         match ask {
-            Ask::Info => {}
+            Ask::Info | Ask::Unsent(_) => {}
             Ask::Quit(yes) => self.quit = matches!(answer, Some((button, _)) if button == yes),
-            Ask::MakeFolder => {
+            Ask::MakeFolder(dir) => {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
-                    self.make_folder(&name);
+                    self.make_folder(&dir, &name);
                 }
             }
-            Ask::EditNew => {
+            Ask::EditNew(dir) => {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
-                    let path = self.resolve(&name);
+                    let path = resolve_from(&dir, &name);
                     // Neovim is only given files that it can write.
                     if nfar_vfs::is_virtual(&path) {
                         let why = "This only works in folders on this computer.";
@@ -1027,6 +1110,14 @@ impl App {
                     self.connect(side, target);
                 }
             }
+            Ask::Changed { path, copy } => {
+                if let Some((1, _)) = answer {
+                    self.store(copy, path, None);
+                } else {
+                    let what = "Nothing was saved there. What you wrote is in";
+                    self.info("Kept", vec![what.into(), copy.display().to_string()]);
+                }
+            }
             Ask::Undo(stepped) => {
                 if let Some((0, _)) = answer {
                     // A job may have ended meanwhile; then show what is last now.
@@ -1089,8 +1180,8 @@ impl App {
         self.ask(dialog, Ask::Delete { paths, wipe });
     }
 
-    fn make_folder(&mut self, name: &str) {
-        let path = self.resolve(name);
+    fn make_folder(&mut self, dir: &Path, name: &str) {
+        let path = resolve_from(dir, name);
         if nfar_vfs::is_virtual(&path) {
             return self.make_folder_elsewhere(path);
         }
@@ -1266,8 +1357,10 @@ impl App {
             }
             JobEvent::Done { cancelled, moved, .. } => {
                 let done = self.job.take();
-                if !moved.is_empty() && done.as_ref().is_some_and(|job| !job.takes_back) {
-                    self.done(undo::Step::Moved(moved));
+                if done.as_ref().is_some_and(|job| job.takes_back) {
+                    self.undone(&moved);
+                } else if !moved.is_empty() {
+                    self.done(undo::Step::moved(moved));
                 }
                 if let Some(job) = done.filter(|_| !cancelled) {
                     self.unselect(&job.sources);
@@ -1295,14 +1388,9 @@ impl App {
         panel::rows(panel_areas(self.area())[side.index()].height)
     }
 
+    /// A typed path, as seen from the panel's folder.
     fn resolve(&self, text: &str) -> PathBuf {
-        if let Some(root) = drive_root(text) {
-            return root;
-        }
-        if text.starts_with("ssh://") {
-            return normalize(Path::new(text));
-        }
-        normalize(&self.panel().dir.join(expand_home(text)))
+        resolve_from(&self.panel().dir, text)
     }
 
     fn toggle_and_step(&mut self, delta: isize) {
@@ -1329,12 +1417,7 @@ impl App {
         let moved = panel.dir != before;
         match nfar_fs::read_dir(&panel.dir, panel.show_hidden) {
             Ok(entries) => self.refill(side, entries),
-            Err(e) => {
-                let e = format!("{e:#}");
-                if self.overlay.is_none() {
-                    self.error("Cannot read the folder", e);
-                }
-            }
+            Err(e) => self.error("Cannot read the folder", format!("{e:#}")),
         }
         if moved {
             self.rewatch();
@@ -1607,6 +1690,17 @@ impl App {
             drives.iter().map(|d| format!("&{}", display_name(d.as_os_str()))).collect();
         self.overlay = Some(Overlay::Drives(ListMenu::new("Drive", &titles), side, drives));
     }
+}
+
+/// A typed path, as seen from `dir`.
+fn resolve_from(dir: &Path, text: &str) -> PathBuf {
+    if let Some(root) = drive_root(text) {
+        return root;
+    }
+    if text.starts_with("ssh://") {
+        return normalize(Path::new(text));
+    }
+    normalize(&dir.join(expand_home(text)))
 }
 
 fn sources(request: &JobRequest) -> &[PathBuf] {
