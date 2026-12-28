@@ -33,6 +33,8 @@ struct State {
     swaps_above: Vec<(Vec<u8>, u32, Vec<u8>, Vec<u8>)>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
+    /// How many times something has been asked about.
+    asked: u32,
     /// How many times a folder has been listed.
     listed: u32,
     /// Folders in which a marker is refused, as often as said.
@@ -180,6 +182,7 @@ impl Files for Memory {
 
     fn stat(&self, path: &[u8]) -> io::Result<Item> {
         let mut state = self.0.lock().unwrap();
+        state.asked += 1;
         Self::trip(&mut state, "stat", path)?;
         // Looking for another job's temporary file, by the folder it would be in.
         if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
@@ -1381,4 +1384,27 @@ fn where_the_marker_cannot_be_looked_for_nothing_is_moved_between_folders() {
     let report = world.run(copy("ssh://dot/p/d", "ssh://me@dot/q"), &[], &[]);
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(world.machine.has("/q/d/e/last"));
+}
+
+#[test]
+fn a_plain_copy_asks_little_about_each_file() {
+    let world = World::new(&[("/d", Node::Folder)]);
+    fs::create_dir(world.path("up")).unwrap();
+    for i in 0..100 {
+        world.machine.0.lock().unwrap().nodes.insert(format!("/d/{i}").into(), file("x"));
+        fs::write(world.path("up").join(i.to_string()), "x").unwrap();
+    }
+    let asked = |m: &Memory| std::mem::take(&mut m.0.lock().unwrap().asked);
+
+    // Up: what is there, and the folder before writing and before renaming.
+    let report = world.run(copy(world.path("up"), "ssh://o/"), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let up = asked(&world.other);
+    assert!(up <= 310, "{up}");
+
+    // Down: what it is, once to count it and once to copy it.
+    let report = world.run(copy("ssh://h/d", world.disk.path()), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let down = asked(&world.machine);
+    assert!(down <= 110, "{down}");
 }

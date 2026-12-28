@@ -611,7 +611,6 @@ impl Job {
                 "special files (pipes, sockets, devices) are not copied",
             ));
         }
-        self.still_inside().map_err(|e| fail(to, target, e))?;
         // A link over what it leads to would leave neither.
         if overwrite && matches!(item.kind, ItemKind::Link { .. }) {
             let text = from.files.read_link(source).map_err(|e| fail(from, source, e))?;
@@ -624,6 +623,8 @@ impl Job {
             }
         }
         if mv && one_machine(from, to) {
+            // Copying looks again, as late as it can, before it writes.
+            self.still_inside().map_err(|e| fail(to, target, e))?;
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
                     self.record(to, target, false);
@@ -649,7 +650,13 @@ impl Job {
         // What did not arrive is not counted.
         let mut temp = temp.inspect_err(|_| self.progress.bytes_done = before)?;
         self.check()?;
-        let same = same_file(ends, source, target, &temp.path, overwrite);
+        // A copy where nothing was cannot have written over its source, and
+        // keeps the source in any case: then there is nothing to ask.
+        let same = if mv || overwrite {
+            same_file(ends, source, target, &temp.path, overwrite)
+        } else {
+            Same::No
+        };
         if matches!(same, Same::Yes) {
             return Err(fail(from, source, SAME_FILE));
         }
