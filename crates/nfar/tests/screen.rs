@@ -1264,6 +1264,8 @@ fn a_late_error_leaves_the_job_waiting() {
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
     app.wait("Neovim stopped");
     app.send("\r");
+    // The error may have covered the window of the job.
+    app.wait_gone("Neovim stopped");
     app.wait_job();
     app.quit();
 }
