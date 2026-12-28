@@ -1,4 +1,4 @@
-use crate::{InputLine, draw, keybar, panel, strings, theme};
+use crate::{InputLine, draw, keybar, panel, preview, strings, theme};
 use nfar_core::{CellGrid, GridCell, KeyModifiers, PanelState, Preview, Rgb, Side, text};
 use ratatui::{
     buffer::Buffer,
@@ -51,7 +51,12 @@ pub fn draw_screen(area: Rect, buf: &mut Buffer, view: &ScreenView) -> Option<(u
             let reserve =
                 if side == Side::Right { text::width(view.clock).saturating_sub(1) } else { 0 };
             let active = side == view.active;
-            panel::draw_reserving(areas[i], buf, view.panels[i], active, reserve);
+            match view.preview.filter(|_| !active) {
+                Some((shown, scroll)) => {
+                    preview::draw_reserving(areas[i], buf, shown, scroll, reserve);
+                }
+                None => panel::draw_reserving(areas[i], buf, view.panels[i], active, reserve),
+            }
         }
     }
     if view.visible[1] && areas[1].height > 0 {
