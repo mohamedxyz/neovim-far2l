@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use nfar_core::{FileEntry, FileKind};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,28 @@ impl Stamp {
     }
 }
 
+/// Saving would give the file another owner or group, which needs the user's
+/// consent. Nothing has been changed.
+#[derive(Debug)]
+pub struct NewOwner {
+    /// Those it has now.
+    pub owner: String,
+    pub group: String,
+}
+
+impl fmt::Display for NewOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NewOwner { owner, group } = self;
+        write!(
+            f,
+            "it belongs to user {owner} and group {group}, which saving cannot keep; \
+             it has been left as it was"
+        )
+    }
+}
+
+impl std::error::Error for NewOwner {}
+
 /// Paths are bytes with `/` between names, as in `Place`; for the local disk
 /// they are the disk's own. Names come from strangers: whoever joins one to a
 /// local path must check it first.
@@ -91,6 +114,16 @@ pub trait Files: Send + Sync {
     /// `replace` allows an existing file at `to` to be replaced, at once if the other side can.
     fn rename(&self, _from: &[u8], _to: &[u8], _replace: bool) -> io::Result<()> {
         Err(read_only())
+    }
+
+    /// Fails if the user may not write to the file at `path`, without changing it.
+    fn may_write(&self, _path: &[u8]) -> io::Result<()> {
+        Err(read_only())
+    }
+
+    /// Give `path` the owner, group and permissions of `like`, where allowed.
+    fn set_owner(&self, _path: &[u8], _like: &Item) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -280,6 +313,10 @@ impl Files for Disk {
     fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
         let (from, to) = (disk_path(from)?, disk_path(to)?);
         if replace { fs::rename(from, to) } else { rename_new(&from, &to) }
+    }
+
+    fn may_write(&self, path: &[u8]) -> io::Result<()> {
+        OpenOptions::new().write(true).open(disk_path(path)?).map(drop)
     }
 }
 
@@ -552,6 +589,11 @@ pub fn temp_beside(disk: bool, target: &[u8]) -> Vec<u8> {
 
 /// Replace `inner` with the content of `local`. With `seen`, only if the file is
 /// still as it was then; false says that it is not, and nothing has been written.
+///
+/// A file the user may not write is refused, and one whose owner or group would
+/// change fails with `NewOwner`. The new content takes the file's name, so other
+/// hard links to it keep the old content: SFTP 3 does not tell how many links a
+/// file has, and writing into it instead could leave half a file.
 pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>) -> Result<bool> {
     let (target, old) = behind_links(files, inner).context("cannot save")?;
     let kind = old.as_ref().map(|o| o.kind);
@@ -561,7 +603,10 @@ pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>)
     if seen.is_some_and(|seen| old.as_ref().map(Stamp::of) != Some(seen)) {
         return Ok(false);
     }
-    let new = NewFile { mode: old.and_then(|o| o.mode), modified: None };
+    if old.is_some() {
+        files.may_write(&target).context("cannot save over this file")?;
+    }
+    let new = NewFile { mode: old.as_ref().and_then(|o| o.mode), modified: None };
     let temp = loop {
         let temp = temp_beside(is_windows_disk(&target), &target);
         let mut content = File::open(local).context("cannot read the edited copy")?;
@@ -575,16 +620,49 @@ pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>)
             }
         }
     };
-    // The upload can take long, so look once more before replacing.
-    let replaced = match seen.map(|seen| unchanged(files, &target, seen)) {
-        Some(Ok(false)) => Ok(false),
-        Some(Err(e)) => Err(e),
-        _ => files.rename(&temp, &target, true).map(|()| true),
-    };
+    let replaced = replace(files, &temp, &target, old.as_ref(), seen);
     if !matches!(replaced, Ok(true)) {
         let _ = files.remove(&temp, false);
     }
-    replaced.context("cannot save")
+    replaced
+}
+
+/// Put the uploaded `temp` in the place of `target`, which was `old`.
+fn replace(
+    files: &dyn Files,
+    temp: &[u8],
+    target: &[u8],
+    old: Option<&Item>,
+    seen: Option<Stamp>,
+) -> Result<bool> {
+    if let Some(old) = old {
+        keep_owner(files, temp, old)?;
+    }
+    // The upload can take long, so look once more before replacing.
+    if let Some(seen) = seen
+        && !unchanged(files, target, seen).context("cannot save")?
+    {
+        return Ok(false);
+    }
+    files.rename(temp, target, true).context("cannot save")?;
+    Ok(true)
+}
+
+fn keep_owner(files: &dyn Files, temp: &[u8], old: &Item) -> Result<()> {
+    let kept = || -> io::Result<bool> {
+        let new = files.stat(temp)?;
+        Ok((&new.owner, &new.group) == (&old.owner, &old.group))
+    };
+    if kept().context("cannot save")? {
+        return Ok(());
+    }
+    // Whether refused or ignored, what counts is how the file looks afterwards.
+    let set = files.set_owner(temp, old);
+    if kept().context("cannot save")? {
+        return set.context("cannot save");
+    }
+    let (owner, group) = (old.owner.clone(), old.group.clone());
+    Err(NewOwner { owner, group }).context("cannot save")
 }
 
 #[cfg(test)]

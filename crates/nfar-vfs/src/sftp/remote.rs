@@ -259,6 +259,12 @@ impl Remote {
         })
     }
 
+    fn set_attrs(&self, path: &[u8], attrs: &Attrs) -> io::Result<()> {
+        done(self.conn().call(wire::SETSTAT, |p| {
+            p.string(path).attrs(attrs);
+        })?)
+    }
+
     fn plain_rename(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
         done(self.conn().call(wire::RENAME, |p| {
             p.string(from).string(to);
@@ -448,6 +454,22 @@ impl Files for Remote {
         done(self.conn().call(wire::EXTENDED, |p| {
             p.string(POSIX_RENAME.as_bytes()).string(from).string(to);
         })?)
+    }
+
+    fn may_write(&self, path: &[u8]) -> io::Result<()> {
+        Handle::new(&self.0, wire::OPEN, |p| {
+            p.string(path).u32(wire::OPEN_WRITE).attrs(&Attrs::default());
+        })?
+        .close()
+    }
+
+    fn set_owner(&self, path: &[u8], like: &Item) -> io::Result<()> {
+        let (Ok(user), Ok(group)) = (like.owner.parse(), like.group.parse()) else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        self.set_attrs(path, &Attrs { owner: Some((user, group)), ..Attrs::default() })?;
+        // Changing the owner drops the set-id bits, so the mode comes after.
+        self.set_attrs(path, &Attrs { mode: like.mode, ..Attrs::default() })
     }
 }
 
