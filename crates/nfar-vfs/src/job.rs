@@ -4,6 +4,7 @@
 //! engine in `nfar-fs`. Data goes into a temporary file beside the target and
 //! is renamed into place when complete.
 
+mod live;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -71,13 +72,15 @@ fn run_on(
         skipped: 0,
         written: HashMap::new(),
         inside: Vec::new(),
+        open: Box::new(open),
+        lives: Vec::new(),
     };
     let spawned = thread::Builder::new()
         .name("nfar-vfs-job".into())
         // Recursion goes as deep as the tree being processed.
         .stack_size(16 << 20)
         .spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| job.run(&open, request)));
+            let result = catch_unwind(AssertUnwindSafe(|| job.run(request)));
             let cancelled = match result {
                 Ok(flow) => flow.and_then(|()| job.check()).is_err(),
                 Err(_) => {
@@ -87,6 +90,7 @@ fn run_on(
                     true
                 }
             };
+            job.tidy_up();
             job.send_progress();
             job.done(kind, cancelled);
         });
@@ -187,7 +191,7 @@ fn open(vfs: &Vfs, dir: &Path) -> Opened {
 
 /// The side of a destination. An archive file with no separator after it is a
 /// file in its folder, not a way into it.
-fn open_target(open: &impl Fn(&Path) -> Opened, dest: &Path, slashed: bool) -> Opened {
+fn open_target(open: &mut dyn FnMut(&Path) -> Opened, dest: &Path, slashed: bool) -> Opened {
     // `Place` does not see an archive behind a separator.
     let trimmed: PathBuf = dest.components().collect();
     let Place::Archive { inner, .. } = Place::of(&trimmed) else { return open(dest) };
@@ -224,6 +228,10 @@ struct Job {
     written: HashMap<String, Vec<Vec<u8>>>,
     /// The folders being worked in, on both sides, with the innermost last.
     inside: Vec<(Side, Vec<u8>)>,
+    /// Gives the side that a folder is on.
+    open: Box<dyn Fn(&Path) -> Opened + Send>,
+    /// The sides in use, to open again.
+    lives: Vec<Arc<live::Live>>,
 }
 
 enum Conflict {
@@ -253,12 +261,12 @@ fn may_create(side: &Side, name: &[u8]) -> bool {
 }
 
 impl Job {
-    fn run(&mut self, open: &impl Fn(&Path) -> Opened, request: JobRequest) -> Flow {
+    fn run(&mut self, request: JobRequest) -> Flow {
         match request {
-            JobRequest::Copy { sources, dest } => self.copy_or_move(open, false, sources, &dest),
-            JobRequest::Move { sources, dest } => self.copy_or_move(open, true, sources, &dest),
+            JobRequest::Copy { sources, dest } => self.copy_or_move(false, sources, &dest),
+            JobRequest::Move { sources, dest } => self.copy_or_move(true, sources, &dest),
             JobRequest::Wipe { paths } => {
-                for (side, paths) in self.open_all(open, paths)? {
+                for (side, paths) in self.open_all(paths)? {
                     self.wipe_all(&side, &paths)?;
                 }
                 Ok(())
@@ -279,11 +287,7 @@ impl Job {
 
     /// Open the folders the paths are in. The paths themselves may be archives,
     /// which are files to whoever copies or deletes them.
-    fn open_all(
-        &mut self,
-        open: &impl Fn(&Path) -> Opened,
-        paths: Vec<PathBuf>,
-    ) -> Flow<Vec<(Side, Vec<Vec<u8>>)>> {
+    fn open_all(&mut self, paths: Vec<PathBuf>) -> Flow<Vec<(Side, Vec<Vec<u8>>)>> {
         let mut out: Vec<(Side, Vec<Vec<u8>>)> = Vec::new();
         let mut last: Option<PathBuf> = None;
         for path in paths {
@@ -298,7 +302,7 @@ impl Job {
             if last.as_deref() != Some(dir) {
                 let opened = loop {
                     self.check()?;
-                    match open(dir) {
+                    match self.connect(dir) {
                         Ok(opened) => break Some(opened),
                         Err(e) => {
                             if !self.error_at(dir.to_path_buf(), format!("{e:#}"))? {
@@ -323,19 +327,13 @@ impl Job {
         Ok(out)
     }
 
-    fn copy_or_move(
-        &mut self,
-        open: &impl Fn(&Path) -> Opened,
-        mv: bool,
-        sources: Vec<PathBuf>,
-        dest: &Path,
-    ) -> Flow {
+    fn copy_or_move(&mut self, mv: bool, sources: Vec<PathBuf>, dest: &Path) -> Flow {
         let bytes = dest.as_os_str().as_encoded_bytes();
         // Telling a folder to be made, which only the typed text shows.
         let slashed = bytes.ends_with(b"/") || cfg!(windows) && bytes.ends_with(b"\\");
         let (to, inner) = loop {
             self.check()?;
-            match open_target(open, dest, slashed) {
+            match open_target(&mut |dir| self.connect(dir), dest, slashed) {
                 Ok(opened) => break opened,
                 Err(e) => {
                     if !self.error_at(dest.to_path_buf(), format!("{e:#}"))? {
@@ -346,7 +344,7 @@ impl Job {
         };
         // Several sources, or a slash, ask for a folder to be made.
         let folder = slashed || sources.len() > 1;
-        for (from, sources) in self.open_all(open, sources)? {
+        for (from, sources) in self.open_all(sources)? {
             self.transfer_all(mv, (&from, &sources), (&to, &inner), folder)?;
         }
         Ok(())
@@ -417,7 +415,10 @@ impl Job {
             let message = message.to_string();
             let id = self.id;
             match self.ask(|reply| JobEvent::Error { id, path, message, reply })? {
-                ErrorReply::Retry => return Ok(true),
+                ErrorReply::Retry => {
+                    self.reconnect();
+                    return Ok(true);
+                }
                 ErrorReply::Skip => {}
                 ErrorReply::SkipAll => self.ignore_errors = true,
                 ErrorReply::Cancel => return self.abort(),

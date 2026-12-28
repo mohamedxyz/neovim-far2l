@@ -984,3 +984,91 @@ impl Files for Meddling {
         self.0.read_link(path)
     }
 }
+
+/// One connection to a machine, which the first write through it cuts off.
+struct Line {
+    far: Arc<Memory>,
+    first: bool,
+    dead: AtomicBool,
+}
+
+impl Line {
+    fn alive(&self) -> io::Result<&Memory> {
+        match self.dead.load(Ordering::SeqCst) {
+            false => Ok(&self.far),
+            true => Err(io::Error::other("connection lost")),
+        }
+    }
+}
+
+impl Files for Line {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        self.alive()?.list(dir)
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        self.alive()?.stat(path)
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        self.alive()?.read(path)
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.alive()?.read_link(path)
+    }
+
+    fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
+        if self.first && path.ends_with(b".tmp") {
+            self.alive()?.write(path, &mut content.take(2), new)?;
+            self.dead.store(true, Ordering::SeqCst);
+        }
+        self.alive()?.write(path, content, new)
+    }
+
+    fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        self.alive()?.remove(path, is_dir)
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
+        self.alive()?.rename(from, to, replace)
+    }
+}
+
+#[test]
+fn a_retry_opens_the_lost_connection_again_and_clears_up() {
+    for answer in [ErrorReply::Retry, ErrorReply::Skip] {
+        let far = Arc::new(Memory::with(&[]));
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("a"), "alpha").unwrap();
+        let (memory, opened) = (far.clone(), AtomicU64::new(0));
+        let open = move |path: &Path| -> Opened {
+            let text = path.to_str().unwrap();
+            Ok(match text.strip_prefix("ssh://h") {
+                Some(rest) => {
+                    let first = opened.fetch_add(1, Ordering::SeqCst) == 0;
+                    let line = Line { far: memory.clone(), first, dead: AtomicBool::new(false) };
+                    let side = Side {
+                        files: Arc::new(line),
+                        kind: SideKind::Machine,
+                        base: "ssh://h".into(),
+                    };
+                    (side, rest.as_bytes().to_vec())
+                }
+                None => {
+                    let side =
+                        Side { files: Arc::new(Disk), kind: SideKind::Disk, base: "".into() };
+                    (side, text.as_bytes().to_vec())
+                }
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        let request = copy(dir.path().join("a"), "ssh://h/");
+        run_on(open, request, tx, Arc::new(AtomicBool::new(false)));
+        let report = finish(rx, &[], &[answer]);
+        assert_eq!(report.errors, ["connection lost"]);
+        // Skipped or not, what was half written is gone in the end.
+        let expected: &[&str] = if answer == ErrorReply::Retry { &["/", "/a"] } else { &["/"] };
+        assert_eq!(far.paths(), expected);
+    }
+}
