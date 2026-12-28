@@ -84,6 +84,7 @@ enum Ask {
     MakeFolder(PathBuf),
     EditNew(PathBuf),
     Transfer {
+        dir: PathBuf,
         sources: Vec<PathBuf>,
         dest: PathBuf,
         shown: String,
@@ -196,6 +197,9 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
+    /// A choice in a list of files, and the keys after it, from before the files
+    /// were found.
+    ahead: Option<(Instant, Vec<KeyEvent>)>,
     comparing: Option<editor::Comparing>,
     /// Files on their way here.
     fetching: usize,
@@ -271,6 +275,7 @@ impl App {
             quick: None,
             vfs: Vfs::default(),
             awaited: [None, None],
+            ahead: None,
             comparing: None,
             fetching: 0,
             storing: Vec::new(),
@@ -445,7 +450,10 @@ impl App {
             AppEvent::Input(Event::Resize(width, height)) => self.resize(Size { width, height }),
             AppEvent::Input(_) | AppEvent::Wake => {}
             AppEvent::InputClosed => self.quit = true,
-            AppEvent::Found => self.refresh_picker(),
+            AppEvent::Found => {
+                self.refresh_picker();
+                self.catch_up();
+            }
             AppEvent::Elsewhere(report) => self.report(report),
             AppEvent::Git => self.show_marks(),
             AppEvent::Job(event) => self.job_event(event),
@@ -1016,13 +1024,13 @@ impl App {
                     self.open_editor(path, false, StartAt::Top);
                 }
             }
-            Ask::Transfer { sources, dest, shown, moving } => {
+            Ask::Transfer { dir, sources, dest, shown, moving } => {
                 let Some((0, text)) = answer else { return };
                 if text.is_empty() {
                     return;
                 }
                 // The text is a lossy rendering; keep the exact path if untouched.
-                let dest = if text == shown { dest } else { self.resolve(&text) };
+                let dest = if text == shown { dest } else { resolve_from(&dir, &text) };
                 if text.ends_with(std::path::is_separator)
                     && !nfar_vfs::is_virtual(&dest)
                     && !dest.is_dir()
@@ -1150,7 +1158,7 @@ impl App {
         let prompt = format!("{verb} {} to:", describe(&sources));
         self.ask(
             Dialog::input(title, &prompt, &shown, &[title, "Cancel"]),
-            Ask::Transfer { sources, dest, shown, moving },
+            Ask::Transfer { dir: self.panel().dir.clone(), sources, dest, shown, moving },
         );
     }
 

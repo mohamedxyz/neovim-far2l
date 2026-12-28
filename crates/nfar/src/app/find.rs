@@ -10,8 +10,6 @@ use nfar_ui::{Field, Form, FormResult, PickResult, Picker};
 
 /// The longest that choosing a file waits for the whole tree to be ranked.
 const CATCH_UP: Duration = Duration::from_millis(500);
-/// And for there to be anything at all to choose.
-const FIRST_FIND: Duration = Duration::from_secs(3);
 const FIND_KEYS: &str = "Enter goes there, F3 views, F4 edits";
 const SEARCH_KEYS: &str = "Enter edits, F3 views, Tab goes there";
 const FOLDER_KEYS: &str = "Enter goes there, Shift+Del forgets";
@@ -217,36 +215,49 @@ impl App {
         }
     }
 
-    /// People type a name and press Enter in one go. Let the list catch up, so
-    /// that they get what they typed and not what was on top before. False if
-    /// the list is still for other letters, and nothing in it may be chosen.
-    fn catch_up(&mut self) -> bool {
+    /// Whether what the user typed has its answer, so that they get that and not
+    /// what was on top before. `asked` is when they chose.
+    fn caught_up(&self, asked: Instant) -> bool {
         let Some(Overlay::Picker(picker, Pick::Files { finder, .. })) = &self.overlay else {
             return true;
         };
-        let started = Instant::now();
-        let ranked = loop {
-            let found = finder.results();
-            let ranked = found.query == picker.text();
-            // Until the tree is read, a better match may still turn up.
-            if ranked && found.done {
-                break true;
-            }
-            let worth_waiting = !ranked || found.hits.is_empty();
-            if started.elapsed() >= if worth_waiting { FIRST_FIND } else { CATCH_UP } {
-                break ranked;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        self.refresh_picker();
-        ranked
+        let found = finder.results();
+        // Until the tree is read, a better match may still turn up.
+        let enough = !found.hits.is_empty() && asked.elapsed() >= CATCH_UP;
+        found.query == picker.text() && (found.done || enough)
+    }
+
+    /// Carry on with the keys that came before the files were found.
+    pub(super) fn catch_up(&mut self) {
+        if self.ahead.as_ref().is_some_and(|(asked, _)| self.caught_up(*asked))
+            && let Some((_, keys)) = self.ahead.take()
+        {
+            let mut keys = keys.into_iter();
+            keys.next().into_iter().for_each(|key| self.pick_with(key));
+            keys.for_each(|key| self.key(key));
+        }
     }
 
     pub(super) fn picker_key(&mut self, key: KeyEvent) {
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::F(3 | 4)) && !self.catch_up()
-        {
-            return;
+        // People type a name, press Enter and go on typing in one go.
+        match &mut self.ahead {
+            Some(_) if key.code == KeyCode::Esc => self.ahead = None,
+            Some((_, keys)) => return keys.push(key),
+            None => {}
         }
+        let now = Instant::now();
+        let chooses = matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::F(3 | 4));
+        if chooses && !self.caught_up(now) {
+            self.ahead = Some((now, vec![key]));
+        } else {
+            if chooses {
+                self.refresh_picker();
+            }
+            self.pick_with(key);
+        }
+    }
+
+    fn pick_with(&mut self, key: KeyEvent) {
         let Some(Overlay::Picker(mut picker, pick)) = self.overlay.take() else { return };
         let wish = match (key.code, &pick) {
             (_, Pick::Folders { .. }) => Wish::Usual,
@@ -265,6 +276,7 @@ impl App {
     }
 
     pub(super) fn picker_mouse(&mut self, mouse: MouseEvent) {
+        self.ahead = None;
         let area = self.area();
         let Some(Overlay::Picker(mut picker, pick)) = self.overlay.take() else { return };
         let result = picker.mouse(area, mouse);
@@ -272,6 +284,7 @@ impl App {
     }
 
     pub(super) fn picker_paste(&mut self, text: &str) {
+        self.ahead = None;
         let Some(Overlay::Picker(mut picker, pick)) = self.overlay.take() else { return };
         let result = picker.paste(text);
         self.picker_result(picker, pick, result, Wish::Usual);

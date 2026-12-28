@@ -991,7 +991,8 @@ fn a_move_can_be_taken_back() {
 #[test]
 fn project_commands_run_only_once_allowed() {
     let mut app = App::start_with(&[], |root| {
-        let menu = "[[menu]]\ntitle = \"Leave a trace\"\ncommand = \"echo hi > trace.txt\"\n";
+        let menu =
+            "[[menu]]\ntitle = \"Leave a trace\"\ncommand = \"echo hi > trace.txt; sleep 1\"\n";
         fs::write(root.join("left/.nfar.toml"), menu).unwrap();
     });
     let trace = app.path("left/trace.txt");
@@ -1016,7 +1017,7 @@ fn project_commands_run_only_once_allowed() {
     app.wait("Leave a trace");
     app.send("\r");
     app.until("the trace", || trace.exists());
-    app.wait("5Copy");
+    app.wait_gone("║");
     app.wait("║");
 
     // Allowed for good, but only as it was.
@@ -1656,21 +1657,35 @@ fn another_machine_has_no_project_menu() {
     app.quit();
 }
 
+/// Enough files that reading is still under way when Enter is pressed.
+fn big_project(root: &Path) {
+    project(root);
+    for folder in 0..300 {
+        let dir = root.join(format!("left/many/{folder}"));
+        fs::create_dir_all(&dir).unwrap();
+        for file in 0..100 {
+            fs::write(dir.join(format!("{file}.dat")), "").unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_file_typed_before_the_tree_is_read_is_still_found() {
-    let mut app = App::start_with(&[], |root| {
-        project(root);
-        // Enough that reading is still under way when Enter is pressed.
-        for folder in 0..300 {
-            let dir = root.join(format!("left/many/{folder}"));
-            fs::create_dir_all(&dir).unwrap();
-            for file in 0..100 {
-                fs::write(dir.join(format!("{file}.dat")), "").unwrap();
-            }
-        }
-    });
+    let mut app = App::start_with(&[], big_project);
     // All at once, before anything has been found.
     app.send(&format!("{CTRL_P}enroom\r"));
     app.until("the folder", || left_title(&app).contains("deep"));
+    app.quit();
+}
+
+#[test]
+fn keys_after_choosing_a_file_wait_for_it() {
+    let mut app = App::start_with(&[], big_project);
+    app.send(&format!("{CTRL_P}enroom{F4}iAHEAD "));
+    app.wait("AHEAD");
+    app.wait("2Save");
+    app.send(F2);
+    app.send(F10);
+    app.wait("5Copy");
     app.quit();
 }
