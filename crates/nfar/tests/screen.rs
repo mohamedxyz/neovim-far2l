@@ -956,9 +956,9 @@ fn renames_in_bulk_and_takes_it_back() {
     // Two equal names are refused, with a way back to the text.
     app.send(SHIFT_F6);
     app.wait_gone("5Copy");
-    app.wait("a.txt");
+    app.wait("\na.txt");
     app.send(":%s/^a/b/\r");
-    app.wait_gone("a.txt");
+    app.wait_gone("\na.txt");
     app.send(F2);
     app.send(F10);
     app.wait("Cannot rename");
