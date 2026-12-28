@@ -613,6 +613,17 @@ impl Job {
             ));
         }
         self.still_inside().map_err(|e| fail(to, target, e))?;
+        // A link over what it leads to would leave neither.
+        if overwrite && matches!(item.kind, ItemKind::Link { .. }) {
+            let text = from.files.read_link(source).map_err(|e| fail(from, source, e))?;
+            let aim = real(to, target);
+            // From where it goes, and from where it is.
+            if self.leads_to(to, &text, target, &aim)
+                || one_machine(from, to) && self.leads_to(from, &text, source, &aim)
+            {
+                return Err(fail(from, source, SAME_FILE));
+            }
+        }
         if mv && one_machine(from, to) {
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
@@ -678,6 +689,27 @@ impl Job {
             from.files.remove(source, false)
         })?;
         Ok(Some(removed.is_some()))
+    }
+
+    /// Whether a link at `at` saying `text` leads to `aim`, through however
+    /// many other links.
+    fn leads_to(&self, side: &Side, text: &[u8], at: &[u8], aim: &[u8]) -> bool {
+        let (mut text, mut at) = (text.to_vec(), at.to_vec());
+        for _ in 0..40 {
+            let next = if text.starts_with(b"/") || side.disk() && is_absolute(&text) {
+                text
+            } else {
+                side.join(side.parent(&at), &text)
+            };
+            if self.one_and_the_same(side, &real(side, &next), aim) {
+                return true;
+            }
+            match side.files.read_link(&next) {
+                Ok(further) => (text, at) = (further, next),
+                Err(_) => break,
+            }
+        }
+        false
     }
 
     fn copy_link<'a>(
@@ -747,6 +779,10 @@ impl Job {
             return Ok(temp);
         }
     }
+}
+
+fn is_absolute(path: &[u8]) -> bool {
+    crate::files::os_string(path).is_ok_and(|p| std::path::Path::new(&p).is_absolute())
 }
 
 /// Force a new file on the local disk out of the cache. Other sides have no way.

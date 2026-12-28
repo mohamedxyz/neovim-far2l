@@ -47,6 +47,11 @@ fn one_place(side: &Side, a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Job {
+    /// Whether two paths, however spelled, are one place on `side`.
+    pub(super) fn one_and_the_same(&self, side: &Side, a: &[u8], b: &[u8]) -> bool {
+        loose(a) == loose(b) && one_place(side, a, b)
+    }
+
     pub(super) fn record(&mut self, target: &[u8]) {
         self.written.entry(loose(target)).or_default().push(target.to_vec());
     }

@@ -816,6 +816,10 @@ impl Files for Folding {
         self.0.read_link(&self.stored(path))
     }
 
+    fn make_link(&self, path: &[u8], target: &[u8]) -> io::Result<()> {
+        self.0.make_link(&self.stored(path), target)
+    }
+
     fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
         self.0.write(&self.stored(path), content, new)
     }
@@ -1169,4 +1173,49 @@ fn a_destination_that_cannot_be_looked_at_is_not_taken_for_a_new_name() {
             assert!(world.machine.has("/proj/readme"));
         }
     }
+}
+
+#[test]
+fn a_link_does_not_replace_what_it_leads_to() {
+    let link = |to: &str| Node::Link(to.into());
+    let world = World::new(&[
+        ("/real", file("precious")),
+        ("/l", link("real")),
+        ("/m", link("l")),
+        ("/k", Node::Folder),
+        ("/k/real", link("../real")),
+    ]);
+    let before = world.machine.paths();
+    // By the link, by a chain of them, and by one that would lead elsewhere
+    // from where it goes, over the file it leads to from where it is.
+    for (source, dest) in [("l", "real"), ("m", "real"), ("m", "l"), ("k/real", "real")] {
+        for there in ["ssh://h", "ssh://me@h"] {
+            // Under another name of the machine, only what the new link would
+            // lead to from where it goes is known.
+            if source == "k/real" && there == "ssh://me@h" {
+                continue;
+            }
+            let (source, dest) = (format!("ssh://h/{source}"), format!("{there}/{dest}"));
+            for request in [copy(&source, &dest), moving(&source, &dest)] {
+                let report = world.run(request, &[ConflictReply::Overwrite], &[]);
+                assert_eq!(report.errors, [SAME_FILE], "{source} {dest}");
+                assert_eq!(world.machine.paths(), before);
+                assert_eq!(world.machine.data("/real"), b"precious");
+            }
+        }
+    }
+
+    // Spelled another way, on a machine that takes both for one.
+    let mut state = world.other.0.lock().unwrap();
+    state.nodes.insert(b"/Real".to_vec(), file("precious"));
+    state.nodes.insert(b"/l".to_vec(), link("real"));
+    drop(state);
+    let report = world.run(moving("ssh://f/l", "ssh://f/Real"), &[ConflictReply::Overwrite], &[]);
+    assert_eq!(report.errors, [SAME_FILE]);
+    assert_eq!(world.other.data("/Real"), b"precious");
+
+    // A link over another file is as it was.
+    world.machine.0.lock().unwrap().nodes.insert(b"/other".to_vec(), file("o"));
+    let report = world.run(copy("ssh://h/l", "ssh://h/other"), &[ConflictReply::Overwrite], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
 }
