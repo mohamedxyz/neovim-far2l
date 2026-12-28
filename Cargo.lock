@@ -990,6 +990,7 @@ dependencies = [
 name = "nfar-preview"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nfar-core",
  "tempfile",
 ]
