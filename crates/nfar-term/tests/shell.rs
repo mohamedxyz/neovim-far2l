@@ -58,6 +58,8 @@ fn start(program: &str) -> Term {
 fn start_in(program: &str, locale: &str) -> Term {
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join(".bashrc"), "PS1='READY$ '\nFROM_RC=loaded\n").unwrap();
+    // Ubuntu's own zshrc may otherwise stop to ask about directory permissions.
+    fs::write(home.path().join(".zshenv"), "skip_global_compinit=1\n").unwrap();
     fs::write(home.path().join(".zshrc"), "PS1='READY$ '\n").unwrap();
     fs::create_dir_all(home.path().join(".config/fish")).unwrap();
     fs::write(
