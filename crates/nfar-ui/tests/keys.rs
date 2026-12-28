@@ -155,6 +155,41 @@ fn top_menu() {
 }
 
 #[test]
+fn commands_menu_finds_things() {
+    let commands = || {
+        let mut m = TopMenu::new(Side::Left);
+        m.key(key(K::Right));
+        m.key(key(K::Right));
+        m
+    };
+    for (letter, command) in [
+        ('f', Command::FindFile),
+        ('i', Command::SearchText),
+        ('l', Command::Folders),
+        ('b', Command::Bookmark),
+    ] {
+        assert_eq!(commands().key(key(K::Char(letter))), MenuResult::Chosen(command, None));
+    }
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    let shortcuts = vec![(Command::Folders, None, "Ctrl-G".into())];
+    commands().with_shortcuts(shortcuts).draw(area, &mut buf);
+    let rows = text_of(&buf);
+    let at = |label| rows.iter().position(|r| r.contains(label)).unwrap();
+    let first = at("Find a file");
+    let wanted = [
+        ("Find a file", "Ctrl-P"),
+        ("Search in files", "Alt-F7"),
+        ("Folders", "Ctrl-G"),
+        ("Bookmark this folder", "Ctrl-D"),
+    ];
+    for (i, (label, shortcut)) in wanted.into_iter().enumerate() {
+        assert_eq!(at(label), first + i);
+        assert!(rows[first + i].contains(shortcut), "{}", rows[first + i]);
+    }
+}
+
+#[test]
 fn list_menu() {
     let items = ["&make".into(), "&test && run".into(), "plain".into()];
     let mut l = ListMenu::new("User menu", &items);

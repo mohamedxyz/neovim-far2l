@@ -1,0 +1,49 @@
+╔═══════ /home/me/projects/nfar ═══════╗╔═══════ /home/me/projects/nfar ═══18:27
+║n      Name       │       Name        ║║n      Name       │       Name        ║
+║..                │f05.rs             ║║..                │f05.rs             ║
+║.git              │f06.rs             ║║.git              │f06.rs             ║
+║docs              │f07.rs             ║║docs              │f07.rs             ║
+║src               │f08.rs             ║║src               │f08.rs             ║
+║.                                                                             ║
+║a   ╔═════════════════════════ Search in files ══════════════════════════╗    ║
+║b   ║ File mask:                                                         ║    ║
+║C   ║ *.rs                                                               ║    ║
+║C   ║ Containing text:                                                   ║    ║
+║l   ║                                                                    ║    ║
+║R   ║ [ ] Case sensitive                                                 ║    ║
+║ф   ║ [x] Whole words                                                    ║    ║
+║    ╟────────────────────────────────────────────────────────────────────╢    ║
+║f   ║                        { Find } [ Cancel ]                         ║    ║
+║f   ╚════════════════════════════════════════════════════════════════════╝    ║
+║f                                                                             ║
+║f04.rs            │f21.rs             ║║f04.rs            │f21.rs             ║
+╟──────────────────┴───────────────────╢╟──────────────────┴───────────────────╢
+║rc me     me     Folder 26/12/26 18:24║║.. me     me       Up   26/12/26 18:24║
+╚═════ 291 769 bytes in 49 files ══════╝╚═════ 291 769 bytes in 49 files ══════╝
+/home/me/projects/nfar$ cargo test                                             ↑
+1Help   2UserMn 3View   4Edit   5Copy   6RenMov 7MkFold 8Delete 9ConfMn 10Quit  
+--- colours ---
+........cccccccccccccccccccccccc...........................................ccccc
+.y......yyyy...............yyyy..........y......yyyy...............yyyy.........
+................................................................................
+.hhhh....................................hhhh...................................
+.dddd....................................dddd...................................
+.mmmmmmmmmmmmmmmmmm......................ddd....................................
+.hgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg..
+..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+.xggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..gggggkkkkccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccgggggss
+..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..gggggccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccgggggss
+..gggggggggGggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..gggggggggGggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..ggggggggggggggggggggggggggggggGggggggggGggggggggggggggggggggggggggggggggggggss
+..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
+....ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+................................................................................
+................................................................................
+................................................................................
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+nccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnncccccc

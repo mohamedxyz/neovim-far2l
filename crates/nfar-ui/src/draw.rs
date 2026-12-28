@@ -95,6 +95,15 @@ pub fn frame(buf: &mut Buffer, rect: Rect, style: Style) {
     }
 }
 
+/// A title in the middle of a box's top border.
+pub fn title(buf: &mut Buffer, rect: Rect, title: &str, style: Style) {
+    let inner = usize::from(rect.width.saturating_sub(2));
+    if inner > 2 && !title.is_empty() {
+        let title = format!(" {} ", shorten(title, inner - 2));
+        centered(buf, rect.x + 1, rect.y, inner, &title, style);
+    }
+}
+
 /// A single-line rule joined to the double box on both sides.
 pub fn divider(buf: &mut Buffer, rect: Rect, y: u16, style: Style) {
     if rect.width < 2 {

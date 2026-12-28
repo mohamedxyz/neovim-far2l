@@ -77,6 +77,9 @@ pub const MENU: Style = style(Far::White, Far::Cyan);
 pub const MENU_HOTKEY: Style = style(Far::Yellow, Far::Cyan);
 pub const MENU_CURRENT: Style = style(Far::White, Far::Black);
 pub const MENU_CURRENT_HOTKEY: Style = style(Far::Yellow, Far::Black);
+/// Quieter text in a list: details and hints.
+pub const MENU_DIM: Style = style(Far::LightGrey, Far::Cyan);
+pub const MENU_CURRENT_DIM: Style = style(Far::Cyan, Far::Black);
 pub const MENU_BAR: Style = style(Far::Black, Far::Cyan);
 pub const DIALOG: Style = style(Far::Black, Far::LightGrey);
 pub const DIALOG_HOTKEY: Style = style(Far::Yellow, Far::LightGrey);
