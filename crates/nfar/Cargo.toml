@@ -10,6 +10,7 @@ nfar-core.workspace = true
 nfar-find.workspace = true
 nfar-state.workspace = true
 nfar-git.workspace = true
+nfar-preview.workspace = true
 nfar-fs.workspace = true
 nfar-ui.workspace = true
 nfar-nvim.workspace = true

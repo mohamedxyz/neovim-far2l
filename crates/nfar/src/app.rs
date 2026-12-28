@@ -2,6 +2,8 @@ mod editor;
 mod find;
 mod git;
 mod project;
+mod quick;
+mod undo;
 
 use crate::color::Depth;
 use crate::config::{Config, MenuItem, ProjectMenu, expand_home, home, normalize};
@@ -97,6 +99,7 @@ enum Ask {
     Group {
         select: bool,
     },
+    Undo,
     BigFile {
         path: PathBuf,
         view: bool,
@@ -140,6 +143,8 @@ struct Job {
     background: bool,
     /// It was only brought to the front for a question.
     visiting: bool,
+    /// It is itself an undo.
+    takes_back: bool,
     /// What it wants to know before it can go on.
     question: Option<(Dialog, Ask)>,
 }
@@ -169,6 +174,9 @@ pub struct App {
     /// An editor that stays open behind the panels.
     kept: Option<Editor>,
     git: Git,
+    quick: Option<quick::QuickView>,
+    /// What can be taken back, the latest last.
+    steps: Vec<undo::Step>,
     shell: Option<Shell>,
     /// Set while a command started from the command line is running.
     command_started: Option<Instant>,
@@ -227,6 +235,8 @@ impl App {
             editor: None,
             kept: None,
             git,
+            quick: None,
+            steps: Vec::new(),
             shell: None,
             command_started: None,
             shell_was_in: None,
@@ -249,6 +259,7 @@ impl App {
         while !self.quit {
             self.poll_children();
             self.ask_job_question();
+            self.update_quick_view();
             self.draw(terminal)?;
             // Tick for the clock, and faster while waiting for a command to end.
             let wait = if self.command_started.is_some() { 50 } else { 1000 };
@@ -387,6 +398,7 @@ impl App {
     fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let clock = self.corner();
         let labels = self.config.keys.labels();
+        let preview = self.preview();
         let mut shape = CursorShape::Bar;
         terminal.draw(|frame| {
             let area = frame.area();
@@ -415,7 +427,7 @@ impl App {
                         active: self.active,
                         command_line: &self.command_line,
                         shell: grid.as_ref(),
-                        preview: None,
+                        preview: preview.as_ref().map(|(p, scroll)| (&**p, *scroll)),
                         modifiers: KeyModifiers::NONE,
                         labels: labels.as_ref(),
                         clock: &clock,
@@ -540,6 +552,8 @@ impl App {
         let shift = key.modifiers == KeyModifiers::SHIFT;
         let mut step = |delta| self.panels[self.active.index()].move_cursor(delta, rows);
         match key.code {
+            KeyCode::PageUp if shift => self.scroll_preview(-(rows as isize)),
+            KeyCode::PageDown if shift => self.scroll_preview(rows as isize),
             KeyCode::Up if plain => step(-1),
             KeyCode::Down if plain => step(1),
             KeyCode::PageUp if plain => step(-page),
@@ -687,6 +701,13 @@ impl App {
         else {
             return;
         };
+        if self.quick.is_some() && side != self.active {
+            return match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_preview(-3),
+                MouseEventKind::ScrollDown => self.scroll_preview(3),
+                _ => {}
+            };
+        }
         let rows = self.rows(side);
         let state = &mut self.panels[side.index()];
         let hit = panel::hit(areas[side.index()], state, at.x, at.y);
@@ -762,6 +783,8 @@ impl App {
                 None => self.info("Files", vec!["No file job is running.".to_string()]),
             },
             Command::SwitchPanel => {
+                // The other panel comes back when it is wanted.
+                self.quick = None;
                 if self.visible[self.active.other().index()] {
                     self.active = self.active.other();
                 }
@@ -815,7 +838,9 @@ impl App {
                 }
             }
             Command::BulkRename => self.bulk_rename(),
-            Command::QuickView | Command::Undo | Command::Connect => {}
+            Command::QuickView => self.toggle_quick_view(),
+            Command::Undo => self.ask_undo(),
+            Command::Connect => {}
             Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
@@ -941,12 +966,17 @@ impl App {
             }
             Ask::Rename { dir, renames } => {
                 if let Some((0, _)) = answer {
-                    self.rename_many(&dir, &renames);
+                    self.rename_many(dir, renames);
                 }
             }
             Ask::EditNames { dir, before, after } => {
                 if let Some((0, _)) = answer {
                     self.edit_names_again(dir, before, &after);
+                }
+            }
+            Ask::Undo => {
+                if let Some((0, _)) = answer {
+                    self.undo();
                 }
             }
             Ask::Trust(project) => {
@@ -1044,6 +1074,7 @@ impl App {
             percent: 0,
             background,
             visiting: false,
+            takes_back: matches!(request, JobRequest::MoveBack { .. }),
             question: None,
             handle: nfar_fs::start(request, tx),
         });
@@ -1148,8 +1179,11 @@ impl App {
                 let dialog = Dialog::message("Error", &lines, &buttons, true);
                 self.job_question(dialog, Ask::JobError { reply });
             }
-            JobEvent::Done { cancelled, .. } => {
+            JobEvent::Done { cancelled, moved, .. } => {
                 let done = self.job.take();
+                if !moved.is_empty() && done.as_ref().is_some_and(|job| !job.takes_back) {
+                    self.done(undo::Step::Moved(moved));
+                }
                 if let Some(job) = done.filter(|_| !cancelled) {
                     self.unselect(&job.sources);
                 }
@@ -1575,6 +1609,7 @@ Tab other panel, Ins select, + - * select by mask
 Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
 Alt+G changed files, Alt+D compare with the last commit
 F12 back to the editor, Shift+F6 edit names as text
+Ctrl+Q quick view, Ctrl+Z take back a move or rename
 Alt+F12 or Ctrl+G folders, Ctrl+D bookmark
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread

@@ -340,16 +340,26 @@ impl App {
         self.edit_names(dir, before, after);
     }
 
-    pub(super) fn rename_many(&mut self, dir: &Path, renames: &Renames) {
-        if let Err(e) = nfar_fs::rename_many(dir, renames) {
-            self.error("Cannot rename", format!("{e:#}"));
-        } else {
+    pub(super) fn rename_many(&mut self, dir: PathBuf, renames: Renames) {
+        if self.apply_renames(&dir, &renames) {
+            self.done(undo::Step::Renamed(dir, renames));
+        }
+    }
+
+    /// Whether it worked.
+    pub(super) fn apply_renames(&mut self, dir: &Path, renames: &Renames) -> bool {
+        let result = nfar_fs::rename_many(dir, renames);
+        if result.is_ok() {
             for panel in self.panels.iter_mut().filter(|p| p.dir == dir) {
                 panel.selected.clear();
             }
         }
         self.reread(Side::Left);
         self.reread(Side::Right);
+        if let Err(e) = &result {
+            self.error("Cannot rename", format!("{e:#}"));
+        }
+        result.is_ok()
     }
 }
 
