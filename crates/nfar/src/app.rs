@@ -1057,7 +1057,12 @@ impl App {
         let wipe = wipe || self.is_elsewhere(self.active);
         let what = describe(&paths);
         let dialog = if wipe {
-            let text = [format!("Delete {what} for good?"), "This cannot be undone.".into()];
+            let mut text =
+                vec![format!("Delete {what} for good?"), "This cannot be undone.".into()];
+            if let nfar_vfs::Place::Machine { target, .. } = nfar_vfs::Place::of(&self.panel().dir)
+            {
+                text.insert(1, format!("It is on another machine: {target}"));
+            }
             Dialog::message("Wipe", &text, &["&Wipe", "&Cancel"], true)
         } else {
             let text = [format!("Move {what} to the trash?")];

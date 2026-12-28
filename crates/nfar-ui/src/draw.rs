@@ -149,13 +149,21 @@ pub fn tail(s: &str, max: usize) -> &str {
     &s[start..]
 }
 
-/// Shorten from the start with `…`, as Far does with paths.
+/// Shorten from the start with `…`, as Far does with paths. The name of another
+/// machine stays: nobody should forget where they are.
 pub fn shorten_start(s: &str, max: usize) -> String {
     if text::width(s) <= max {
         s.to_owned()
     } else if max == 0 {
         String::new()
     } else {
+        if let Some((machine, path)) = s.strip_prefix("ssh://").and_then(|s| s.split_once('/')) {
+            let machine = tail(machine, max * 2 / 3);
+            let room = max.saturating_sub(text::width(machine) + 2);
+            if room > 0 {
+                return format!("{machine}:…{}", tail(path, room));
+            }
+        }
         format!("…{}", tail(s, max - 1))
     }
 }
@@ -225,6 +233,8 @@ mod tests {
         assert_eq!(shorten_start("/home/me/projects", 9), "…projects");
         assert_eq!(shorten_start("abc", 3), "abc");
         assert_eq!(shorten_start("日本語", 4), "…語");
+        assert_eq!(shorten_start("ssh://me@box/home/me/projects", 18), "me@box:…e/projects");
+        assert_eq!(shorten_start("ssh://me@a.very.long.name/home", 12), "ong.name:…me");
     }
 
     #[test]

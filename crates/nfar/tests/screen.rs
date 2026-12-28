@@ -1159,6 +1159,7 @@ fn works_on_other_machines() {
     app.send("\t\x1b[F");
     app.send(SHIFT_F8);
     app.wait("for good");
+    app.wait("on another machine: me@example");
     app.send("w");
     app.until("the file to go", || !remote.exists());
     app.wait_job();
