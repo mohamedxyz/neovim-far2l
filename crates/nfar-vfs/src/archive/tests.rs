@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Write;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
