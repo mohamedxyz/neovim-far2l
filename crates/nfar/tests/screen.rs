@@ -1655,3 +1655,22 @@ fn another_machine_has_no_project_menu() {
     app.wait_gone("The menu is empty");
     app.quit();
 }
+
+#[test]
+fn a_file_typed_before_the_tree_is_read_is_still_found() {
+    let mut app = App::start_with(&[], |root| {
+        project(root);
+        // Enough that reading is still under way when Enter is pressed.
+        for folder in 0..300 {
+            let dir = root.join(format!("left/many/{folder}"));
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..100 {
+                fs::write(dir.join(format!("{file}.dat")), "").unwrap();
+            }
+        }
+    });
+    // All at once, before anything has been found.
+    app.send(&format!("{CTRL_P}enroom\r"));
+    app.until("the folder", || left_title(&app).contains("deep"));
+    app.quit();
+}
