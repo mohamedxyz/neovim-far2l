@@ -10,7 +10,9 @@ const CHANGE_KEYS: &str = "Enter compares, F4 edits, Tab goes there";
 impl App {
     /// Ask again about the folders on screen.
     pub(super) fn look_at_git(&mut self) {
-        self.git.look(&[&self.panels[0].dir, &self.panels[1].dir]);
+        let dirs = self.panels.iter().map(|p| p.dir.as_path());
+        let dirs: Vec<&Path> = dirs.filter(|d| !nfar_vfs::is_virtual(d)).collect();
+        self.git.look(&dirs);
         self.show_marks();
     }
 

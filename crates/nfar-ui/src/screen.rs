@@ -1,5 +1,5 @@
-use crate::{InputLine, draw, keybar, panel, strings, theme};
-use nfar_core::{CellGrid, GridCell, KeyModifiers, PanelState, Rgb, Side, text};
+use crate::{InputLine, draw, keybar, panel, preview, strings, theme};
+use nfar_core::{CellGrid, GridCell, KeyModifiers, PanelState, Preview, Rgb, Side, text};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,6 +15,8 @@ pub struct ScreenView<'a> {
     pub command_line: &'a InputLine,
     /// Shell output shown where panels are hidden.
     pub shell: Option<&'a CellGrid>,
+    /// The quick view, and how far it is scrolled, in place of the inactive panel.
+    pub preview: Option<(&'a Preview, usize)>,
     pub modifiers: KeyModifiers,
     /// Keybar labels, where they are not the usual ones.
     pub labels: Option<&'a [&'a str; 12]>,
@@ -49,7 +51,12 @@ pub fn draw_screen(area: Rect, buf: &mut Buffer, view: &ScreenView) -> Option<(u
             let reserve =
                 if side == Side::Right { text::width(view.clock).saturating_sub(1) } else { 0 };
             let active = side == view.active;
-            panel::draw_reserving(areas[i], buf, view.panels[i], active, reserve);
+            match view.preview.filter(|_| !active) {
+                Some((shown, scroll)) => {
+                    preview::draw_reserving(areas[i], buf, shown, scroll, reserve);
+                }
+                None => panel::draw_reserving(areas[i], buf, view.panels[i], active, reserve),
+            }
         }
     }
     if view.visible[1] && areas[1].height > 0 {

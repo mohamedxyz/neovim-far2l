@@ -1,0 +1,21 @@
+╔═══════════ Search results ═══════════╗
+║ src/main.rs                 bookmark █
+║ crates/nfar/src/main.rs        12 KB ░
+║ …-folder-name/another/main_screen.rs ░
+║ …のとても長いファイル名/main.txt   1 ░
+║ let main = the_beginning_of_a_v…  42 ░
+║ src/bin/main01.rs                    ░
+║ src/bin/main02.rs                    ░
+║ src/bin/main03.rs                    ░
+╚══════════════════════════════════════╝
+--- colours ---
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+mkkkkkKKKKkkkkkkkkkkkkkkkkkkkkQQQQQQQQkm
+mmmmmmmmmmmmmmmmmmYYYYmmmmmmmmmmmqqqqqmm
+mmmmmmmmmmmmmmmmmmmmmmmmYYYYmmmmmmmmmmmm
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmqmm
+mmmmmmYYYYmmmmmmmmmmmmmmmmmmmmmmmmmmqqmm
+mmmmmmmmmmYYYYmmmmmmmmmmmmmmmmmmmmmmmmmm
+mmmmmmmmmmYYYYmmmmmmmmmmmmmmmmmmmmmmmmmm
+mmmmmmmmmmYYYYmmmmmmmmmmmmmmmmmmmmmmmmmm
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm

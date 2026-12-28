@@ -246,6 +246,53 @@ fn words_match_in_order_and_end_at_the_folder() {
 }
 
 #[test]
+fn trust_is_for_one_file_with_one_content() {
+    let home = Home::new();
+    home.write(r#"{"commands": ["from before there was trust"]}"#);
+    let mut state = home.load();
+    assert_eq!(state.commands().len(), 1);
+    let file = odd_path();
+    assert!(!state.trusts(&file, b"make"));
+    state.trust(&file, b"make");
+    assert!(state.trusts(&file, b"make"));
+    assert!(!state.trusts(&file, b"make "));
+    assert!(!state.trusts(Path::new("/other"), b"make"));
+    state.save().unwrap();
+    let mut again = home.load();
+    assert!(again.trusts(&file, b"make"));
+    again.trust(&file, b"new");
+    assert!(!again.trusts(&file, b"make"));
+    assert_eq!(again.data.trusted.len(), 1);
+}
+
+#[test]
+fn paths_are_trusted_exactly_as_written() {
+    let mut state = State::default();
+    state.trust(Path::new("/a/menu"), b"x");
+    for other in ["/a//menu", "/a/./menu", "/a/menu/", "/A/menu"] {
+        assert!(!state.trusts(Path::new(other), b"x"), "{other}");
+    }
+}
+
+#[test]
+fn trust_merges_and_only_the_latest_are_kept() {
+    let home = Home::new();
+    let mut first = home.load();
+    let mut second = home.load();
+    for i in 0..150 {
+        first.trust(Path::new(&format!("/first/{i}")), b"x");
+        second.trust(Path::new(&format!("/second/{i}")), b"x");
+    }
+    first.save().unwrap();
+    second.save().unwrap();
+    let all = home.load();
+    assert_eq!(all.data.trusted.len(), 200);
+    assert!(!all.trusts(Path::new("/first/99"), b"x"));
+    assert!(all.trusts(Path::new("/first/100"), b"x"));
+    assert!(all.trusts(Path::new("/second/0"), b"x"));
+}
+
+#[test]
 fn a_damaged_file_is_kept() {
     let home = Home::new();
     for (number, text) in ["{ not json", "[1]"].into_iter().enumerate() {

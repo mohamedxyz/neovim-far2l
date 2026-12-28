@@ -1,0 +1,21 @@
+                                        
+   ╔═══════ Search in files ════════╗   
+   ║ File mask:                     ║   
+   ║ *.rs                           ║   
+   ║ Containing text:               ║   
+   ║                                ║   
+   ╟────────────────────────────────╢   
+   ║      { Find } [ Cancel ]       ║   
+   ╚════════════════════════════════╝   
+                                        
+--- colours ---
+gggggggggggggggggggggggggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggkkkkccccccccccccccccccccccccccggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggccccccccccccccccccccccccccccccggggg
+gggggggggggggggggggggggggggggggggggggggg
+ggggggggggggGggggggggGgggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg

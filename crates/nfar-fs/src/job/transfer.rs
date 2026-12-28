@@ -54,13 +54,10 @@ impl Job {
         }
         (self.progress.files_total, self.progress.bytes_total) = total;
 
-        // A move that only changes letter case, on a case-insensitive disk.
         if let ([source], true) = (sources.as_slice(), mv)
             && is_case_rename(source, &dest)
         {
-            let _released = watch::release_under(source);
-            self.attempt(source, || fs::rename(source, &dest))?;
-            return Ok(());
+            return self.case_rename(source, &dest);
         }
 
         let into = fs::metadata(&dest).is_ok_and(|m| m.is_dir());
@@ -93,16 +90,85 @@ impl Job {
             {
                 continue;
             }
-            self.transfer(mv, source, target)?;
+            self.transfer_top(mv, source, target)?;
         }
         Ok(())
     }
 
-    fn transfer(&mut self, mv: bool, source: &Path, mut target: PathBuf) -> Flow<bool> {
+    /// Put each `to` back together from its `from`, which is what a move of
+    /// `from` to exactly that path does.
+    pub(super) fn move_back(&mut self, moves: Vec<(PathBuf, PathBuf)>) -> Flow {
+        let mut pairs = Vec::with_capacity(moves.len());
+        for (from, to) in moves {
+            if !self.refused(&from)? && !self.refused(&to)? {
+                pairs.push((sys::source_path(from), to));
+            }
+        }
+        let mut total = (0, 0);
+        for (from, _) in &pairs {
+            self.scan(from, &mut total)?;
+        }
+        (self.progress.files_total, self.progress.bytes_total) = total;
+        for (from, typed) in pairs {
+            let to = sys::absolute(&typed);
+            if is_case_rename(&from, &to) {
+                self.case_rename(&from, &to)?;
+                continue;
+            }
+            // Look first, so that nothing is made for what is not there.
+            let Some(meta) = self.attempt(&from, || fs::symlink_metadata(&from))? else {
+                continue;
+            };
+            if self.ready(&from, &typed, !meta.is_dir())? {
+                self.transfer_top(true, &from, to)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the name `from` is to get, and make the folder it goes into.
+    fn ready(&mut self, from: &Path, typed: &Path, file: bool) -> Flow<bool> {
+        let to = sys::absolute(typed);
+        while let Err(why) = sys::check_destination(typed, file) {
+            if !self.error(&to, why)? {
+                return Ok(false);
+            }
+        }
+        // Into itself is refused later, and must not leave folders behind first.
+        let parent = to.parent().filter(|p| !p.as_os_str().is_empty());
+        match parent {
+            Some(parent) if !overlaps(from, &to).unwrap_or(true) => {
+                Ok(self.attempt(parent, || fs::create_dir_all(parent))?.is_some())
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// A move that only changes letter case, on a case-insensitive disk.
+    fn case_rename(&mut self, source: &Path, dest: &Path) -> Flow {
+        let _released = watch::release_under(source);
+        if self.attempt(source, || fs::rename(source, dest))?.is_some() {
+            self.note_moved(source, dest);
+        }
+        Ok(())
+    }
+
+    /// Transfer one of the sources asked for, and note whether it can go back.
+    fn transfer_top(&mut self, mv: bool, source: &Path, mut target: PathBuf) -> Flow {
+        self.joined = false;
+        let complete = self.transfer(mv, source, &mut target)?;
+        if mv && complete && !self.joined {
+            self.note_moved(source, &target);
+        }
+        Ok(())
+    }
+
+    /// `target` ends up as the name that was used.
+    fn transfer(&mut self, mv: bool, source: &Path, target: &mut PathBuf) -> Flow<bool> {
         let mut renamed = false;
         loop {
             self.check()?;
-            match self.step(mv, source, &mut target, &mut renamed) {
+            match self.step(mv, source, target, &mut renamed) {
                 Ok(Some(complete)) => return Ok(complete),
                 Ok(None) => {}
                 Err(Fail::Cancel) => return Err(Cancelled),
@@ -185,6 +251,7 @@ impl Job {
             }
         }
 
+        self.joined |= existing.is_some();
         let size = if meta.is_file() { meta.len() } else { 0 };
         self.begin(source, target, size);
         if is_dir {
@@ -229,7 +296,7 @@ impl Job {
         }
         let result = entries.iter().try_fold(true, |complete, child| {
             let name = child.file_name().unwrap_or_default();
-            Ok::<_, Cancelled>(self.transfer(mv, child, target.join(name))? && complete)
+            Ok::<_, Cancelled>(self.transfer(mv, child, &mut target.join(name))? && complete)
         });
         // Last, because writing the contents needs write access and bumps mtime.
         if absent {

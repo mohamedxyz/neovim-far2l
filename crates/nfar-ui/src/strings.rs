@@ -65,6 +65,17 @@ pub const ITEM_SYNC: &str = "Sync &other panel";
 pub const ITEM_OPEN: &str = "Open in its &app";
 pub const ITEM_OUTPUT: &str = "Shell ou&tput";
 pub const ITEM_JOBS: &str = "File &job";
+pub const ITEM_FIND_FILE: &str = "&Find a file";
+pub const ITEM_SEARCH_TEXT: &str = "Search &in files";
+pub const ITEM_FOLDERS: &str = "Fo&lders";
+pub const ITEM_BOOKMARK: &str = "&Bookmark this folder";
+pub const ITEM_CHANGES: &str = "Chan&ged files";
+pub const ITEM_DIFF: &str = "C&ompare with last commit";
+pub const ITEM_BULK_RENAME: &str = "Edit names as &text";
+pub const ITEM_EDITOR: &str = "Back to the &editor";
+pub const ITEM_UNDO: &str = "&Undo move or rename";
+pub const ITEM_CONNECT: &str = "Co&nnect by SSH";
+pub const ITEM_QUICK_VIEW: &str = "&Quick view";
 pub const ITEM_HOME: &str = "Go &home";
 pub const ITEM_ROOT: &str = "Go to &root";
 pub const ITEM_HIDDEN: &str = "Show &hidden files";
@@ -75,6 +86,11 @@ pub const ITEM_QUIT: &str = "&Quit";
 pub const BUTTON_CANCEL: &str = "&Cancel";
 pub const BUTTON_BACKGROUND: &str = "&Background";
 pub const PROGRESS_TO: &str = "to";
+
+/// Which lines of a file the quick view shows; `more` when it was not read to the end.
+pub fn preview_lines(first: usize, last: usize, total: usize, more: bool) -> String {
+    format!("line {first}-{last} of {total}{}", if more { "…" } else { "" })
+}
 
 pub fn progress_total(done: &str, total: &str) -> String {
     format!("Total: {done} of {total} bytes")

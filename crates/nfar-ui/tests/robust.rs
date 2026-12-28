@@ -4,10 +4,12 @@ mod common;
 
 use common::*;
 use nfar_core::{
-    CellGrid, FileKind, KeyModifiers, PanelState, Progress, Rgb, Side, ViewMode, text,
+    CellGrid, FileKind, KeyCode, KeyModifiers, Mark, PanelState, PickItem, Preview, Progress, Rgb,
+    Side, ViewMode, text,
 };
 use nfar_ui::{
-    Dialog, InputLine, ListMenu, ScreenView, TopMenu, draw_grid, draw_screen, keybar, panel, screen,
+    Dialog, Field, Form, InputLine, ListMenu, Picker, ScreenView, TopMenu, draw_grid, draw_screen,
+    keybar, panel, preview, screen,
 };
 use ratatui::crossterm::event::{MouseButton, MouseEventKind::Down};
 use ratatui::{buffer::Buffer, layout::Rect};
@@ -79,6 +81,7 @@ fn every_small_size() {
                         active: Side::Right,
                         command_line: &line,
                         shell,
+                        preview: None,
                         modifiers: KeyModifiers::NONE,
                         labels: None,
                         clock: "18:27",
@@ -202,6 +205,7 @@ fn hidden_panels_show_the_shell() {
         active: Side::Left,
         command_line: &line,
         shell: Some(&shell),
+        preview: None,
         modifiers: KeyModifiers::NONE,
         labels: None,
         clock: "18:27",
@@ -312,4 +316,194 @@ fn status_row_and_totals() {
     assert!(narrow[11].contains(" bytes in 49 files "), "{}", narrow[11]);
     assert!(rows(30)[10].starts_with("║s nobody nogrou Symlin 26/12║"));
     assert!(rows(60)[10].starts_with("║latest ->docs "));
+}
+
+fn nasty_items() -> Vec<PickItem> {
+    let texts = [
+        "",
+        "日本語/日本語日本語日本語日本語日本語日本語日本語日本語.txt",
+        "e\u{301}e\u{301}/\u{301}leading",
+        "a\x1b[2J\r\n\tb/👩‍👩‍👧 family.png",
+        "no separator but a very long line of words that goes on and on and on",
+    ];
+    let mut items = Vec::new();
+    for t in texts {
+        let ends = t.char_indices().map(|(i, c)| i..i + c.len_utf8());
+        items.push(PickItem { text: t.into(), detail: t.into(), matched: ends.collect() });
+        items.push(PickItem {
+            text: t.repeat(3),
+            detail: "7".into(),
+            matched: vec![1..2, t.len()..t.len() * 9, 5..usize::MAX],
+        });
+    }
+    items
+}
+
+#[test]
+fn picker_and_form_at_every_small_size() {
+    let long = "a long 日本語 line e\u{301} ".repeat(20);
+    let mut full = Picker::new(&long, &long);
+    full.set_items(nasty_items(), true);
+    full.set_status(&format!("{long}\n\x1b"));
+    let mut typed = full.clone();
+    typed.paste(&long);
+    typed.set_items(nasty_items(), false);
+    typed.key(key(KeyCode::Up));
+    let pickers = [full.clone().without_input(), full, typed, Picker::new("", "")];
+    let fields: Vec<Field> = (0..6)
+        .flat_map(|i| {
+            [
+                Field::Text { label: long.clone(), value: long.clone() },
+                Field::Check { label: format!("&{i} {long}"), on: i % 2 == 0 },
+            ]
+        })
+        .collect();
+    let forms = [
+        Form::new(&long, fields, &["&Find", "&Cancel", "&Another long button"]),
+        Form::new("", Vec::new(), &[]),
+        Form::new("t", vec![Field::Check { label: String::new(), on: true }], &["OK"]),
+    ];
+    for w in 0..=60 {
+        for h in 0..=20 {
+            let area = Rect::new(0, 0, w, h);
+            let inside = |c: Option<(u16, u16)>| c.is_none_or(|(x, y)| x < w && y < h);
+            let points = [(0, 0), (w / 2, h / 2), (w / 2, 1), (w.saturating_sub(2), h / 3)];
+            for picker in &pickers {
+                let mut p = picker.clone();
+                let mut buf = Buffer::empty(area);
+                assert!(inside(p.draw(area, &mut buf)), "{w}x{h}");
+                assert!(text_of(&buf).iter().all(|r| text::width(r) == usize::from(w)));
+                for (x, y) in points {
+                    p.mouse(area, mouse(Down(MouseButton::Left), x, y));
+                }
+                p.key(key(KeyCode::PageDown));
+                assert!(inside(p.draw(area, &mut buf)), "{w}x{h}");
+            }
+            for form in &forms {
+                let mut f = form.clone();
+                let mut buf = Buffer::empty(area);
+                for _ in 0..16 {
+                    assert!(inside(f.draw(area, &mut buf)), "{w}x{h}");
+                    f.key(key(KeyCode::Tab));
+                }
+                for (x, y) in points {
+                    f.mouse(area, mouse(Down(MouseButton::Left), x, y));
+                }
+            }
+        }
+    }
+    // An area that hangs off the buffer is clipped to it.
+    let mut buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+    let area = Rect::new(5, 2, 40, 20);
+    pickers[2].draw(area, &mut buf);
+    forms[0].draw(area, &mut buf);
+}
+
+#[test]
+fn notes_and_previews_at_every_small_size() {
+    let mut p = awkward(ViewMode::Full);
+    p.note = "日本語-branch\x1b[2J\n +2 *".into();
+    p.marks = p.entries.iter().map(|e| (e.name.clone(), Mark::Untracked)).collect();
+    let preview = Preview {
+        title: "a very long 日本語 name\x07".repeat(5),
+        info: "facts \t ".repeat(20),
+        lines: vec!["語".repeat(200), "e\u{301}\x1b".repeat(50), String::new()],
+        cut: true,
+    };
+    for w in 0..=60 {
+        for h in 0..=20 {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            let mut p = p.clone();
+            for view in VIEWS {
+                p.view = view;
+                panel::draw(area, &mut buf, &p, true);
+            }
+            for scroll in [0, 2, usize::MAX] {
+                preview::draw(area, &mut buf, &preview, scroll);
+                let rows = text_of(&buf);
+                assert!(rows.iter().all(|r| text::width(r) == usize::from(w)), "{w}x{h}");
+                assert!(rows.iter().all(|r| !r.chars().any(char::is_control)));
+            }
+            assert!(preview::max_scroll(area, &preview) <= 3);
+        }
+    }
+}
+
+#[test]
+fn the_note_gives_way_to_the_totals() {
+    let mut p = panel(ViewMode::Medium);
+    let bottom = |p: &PanelState, w: u16| {
+        let area = Rect::new(0, 0, w, 12);
+        let mut buf = Buffer::empty(area);
+        panel::draw(area, &mut buf, p, true);
+        text_of(&buf).remove(11)
+    };
+    let plain: Vec<String> = (20..90).map(|w| bottom(&p, w)).collect();
+    p.note = "a-long-branch-name +12 *".into();
+    let totals = " 291 769 bytes in 49 files ";
+    for (w, plain) in (20..90).zip(plain) {
+        let row = bottom(&p, w);
+        let needed = totals.len() + p.note.len() + 4;
+        if usize::from(w) >= needed {
+            let lead = if usize::from(w) > needed { "╚═ " } else { "╚ " };
+            assert!(row.starts_with(&format!("{lead}{} ", p.note)), "{row}");
+            assert!(row.contains(totals), "{row}");
+        } else {
+            assert_eq!(row, plain, "{w}");
+        }
+    }
+}
+
+#[test]
+fn marks_only_show_in_a_git_tree() {
+    for view in VIEWS {
+        let mut p = panel(view);
+        let area = Rect::new(0, 0, 60, 20);
+        let drawn = |p: &PanelState| {
+            let mut buf = Buffer::empty(area);
+            panel::draw(area, &mut buf, p, true);
+            buf
+        };
+        let plain = drawn(&p);
+        p.marks = p.entries.iter().map(|e| (e.name.clone(), Mark::Conflict)).collect();
+        assert_eq!(drawn(&p), plain);
+        p.note = "main".into();
+        let rows = text_of(&drawn(&p));
+        assert!(rows.iter().any(|r| r.contains('!')), "{view:?}");
+        let parent = rows.iter().find(|r| r.contains("║..")).unwrap();
+        let first = parent.split('│').next().unwrap();
+        assert!(!first.contains('!'), "{view:?} {parent}");
+    }
+}
+
+#[test]
+fn the_quick_view_takes_the_inactive_panel() {
+    let p = panel(ViewMode::Medium);
+    let line = InputLine::new("");
+    let shown = Preview { title: "seen".into(), ..Default::default() };
+    let area = Rect::new(0, 0, 80, 24);
+    for (active, column) in [(Side::Left, 40), (Side::Right, 0)] {
+        for visible in [[true; 2], [active == Side::Left, active == Side::Right]] {
+            let mut buf = Buffer::empty(area);
+            let view = ScreenView {
+                panels: [&p, &p],
+                visible,
+                active,
+                command_line: &line,
+                shell: None,
+                preview: Some((&shown, 0)),
+                modifiers: KeyModifiers::NONE,
+                labels: None,
+                clock: "18:27",
+            };
+            draw_screen(area, &mut buf, &view);
+            let top = &text_of(&buf)[0];
+            let at = top.find("seen").map(|i| top[..i].chars().count());
+            match visible {
+                [true, true] => assert!(at.is_some_and(|x| (column..column + 40).contains(&x))),
+                _ => assert_eq!(at, None),
+            }
+        }
+    }
 }

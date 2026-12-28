@@ -47,11 +47,14 @@ fn fixed_items(menu: usize) -> Vec<Fixed> {
         1 => vec![
             Some((s::ITEM_VIEW, "F3", C::View)),
             Some((s::ITEM_EDIT, "F4", C::Edit)),
+            Some((s::ITEM_DIFF, "Alt-D", C::Diff)),
             Some((s::ITEM_COPY, "F5", C::Copy)),
             Some((s::ITEM_MOVE, "F6", C::Move)),
+            Some((s::ITEM_BULK_RENAME, "Shift-F6", C::BulkRename)),
             Some((s::ITEM_MKDIR, "F7", C::MakeFolder)),
             Some((s::ITEM_DELETE, "F8", C::Delete)),
             Some((s::ITEM_WIPE, "Shift-Del", C::Wipe)),
+            Some((s::ITEM_UNDO, "Ctrl-Z", C::Undo)),
             None,
             Some((s::ITEM_SELECT, "Gray +", C::SelectGroup)),
             Some((s::ITEM_UNSELECT, "Gray -", C::UnselectGroup)),
@@ -62,12 +65,20 @@ fn fixed_items(menu: usize) -> Vec<Fixed> {
             None,
             Some((s::ITEM_SWAP, "Ctrl-U", C::SwapPanels)),
             Some((s::ITEM_PANELS, "Ctrl-O", C::TogglePanels)),
+            Some((s::ITEM_QUICK_VIEW, "Ctrl-Q", C::QuickView)),
             Some((s::ITEM_SYNC, "", C::SyncOther)),
             None,
             Some((s::ITEM_OPEN, "Shift-Enter", C::Open)),
             Some((s::ITEM_OUTPUT, "Shift-F2", C::ShellOutput)),
             Some((s::ITEM_JOBS, "Ctrl-B", C::Jobs)),
+            Some((s::ITEM_EDITOR, "F12", C::SwitchEditor)),
             None,
+            Some((s::ITEM_FIND_FILE, "Ctrl-P", C::FindFile)),
+            Some((s::ITEM_SEARCH_TEXT, "Alt-F7", C::SearchText)),
+            Some((s::ITEM_FOLDERS, "Alt-F12", C::Folders)),
+            Some((s::ITEM_BOOKMARK, "Ctrl-D", C::Bookmark)),
+            Some((s::ITEM_CHANGES, "Alt-G", C::Changes)),
+            Some((s::ITEM_CONNECT, "Alt-S", C::Connect)),
             Some((s::ITEM_HOME, "", C::GoHome)),
             Some((s::ITEM_ROOT, "", C::GoRoot)),
         ],
@@ -343,6 +354,14 @@ impl TopMenu {
             if at < inner {
                 draw::put(buf, x + 1 + at as u16, y, shortcut, inner - at, style);
             }
+        }
+        // Say so when a low screen leaves items out.
+        let right = rect.right() - 1;
+        if visible > 0 && first > 0 {
+            draw::put(buf, right, rect.y + 1, "▲", 1, theme::MENU);
+        }
+        if visible > 0 && first + visible < items.len() {
+            draw::put(buf, right, rect.bottom() - 2, "▼", 1, theme::MENU);
         }
     }
 }

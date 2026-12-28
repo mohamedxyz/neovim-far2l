@@ -1,4 +1,4 @@
-use crate::{InputLine, draw, strings, theme};
+use crate::{draw, input::Prefilled, strings, theme};
 use crossterm::event::{MouseButton, MouseEventKind};
 use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, Progress, text};
 use ratatui::{
@@ -9,7 +9,7 @@ use ratatui::{
 use std::path::Path;
 
 /// Width of the box for dialogs that hold an input line or progress bars.
-const WIDE: usize = 70;
+pub(crate) const WIDE: usize = 70;
 /// Far's blank border in the dialog colour around the box.
 const MARGIN: (u16, u16) = (3, 1);
 
@@ -26,16 +26,8 @@ pub struct Dialog {
 #[derive(Debug, Clone)]
 enum Body {
     Message(Vec<String>),
-    Input {
-        prompt: String,
-        line: InputLine,
-        /// The prefilled value is selected: typing replaces it.
-        selected: bool,
-    },
-    Progress {
-        verb: String,
-        progress: Progress,
-    },
+    Input { prompt: String, input: Prefilled },
+    Progress { verb: String, progress: Progress },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +49,7 @@ pub enum DialogResult {
 /// One row of a dialog's body.
 enum Row<'a> {
     Text { text: String, center: bool },
-    Input(&'a InputLine, bool),
+    Input(&'a Prefilled),
 }
 
 /// Where everything goes, shared by drawing and the mouse.
@@ -83,11 +75,152 @@ impl Layout<'_> {
     }
 }
 
-struct Palette {
-    base: Style,
-    hotkey: Style,
-    current: Style,
-    current_hotkey: Style,
+pub(crate) struct Palette {
+    pub base: Style,
+    pub hotkey: Style,
+    pub current: Style,
+    pub current_hotkey: Style,
+}
+
+pub(crate) const PLAIN: Palette = Palette {
+    base: theme::DIALOG,
+    hotkey: theme::DIALOG_HOTKEY,
+    current: theme::DIALOG_BUTTON_CURRENT,
+    current_hotkey: theme::DIALOG_BUTTON_CURRENT_HOTKEY,
+};
+
+const WARNING: Palette = Palette {
+    base: theme::WARN,
+    hotkey: theme::WARN_HOTKEY,
+    current: theme::WARN_BUTTON_CURRENT,
+    current_hotkey: theme::WARN_BUTTON_CURRENT,
+};
+
+/// How much of the screen a dialog gets.
+pub(crate) struct Space {
+    /// Width of the double-line box.
+    pub width: u16,
+    /// Rows available between its top and bottom borders.
+    pub room: usize,
+    /// One column of padding inside each border, when there is space for it.
+    pub pad: u16,
+    margin: (u16, u16),
+}
+
+impl Space {
+    /// `None` if not even a box fits.
+    pub fn new(area: Rect, wanted: usize) -> Option<Self> {
+        let mx = if area.width >= 24 { MARGIN.0 } else { 0 };
+        let my = if area.height >= 9 { MARGIN.1 } else { 0 };
+        let width = wanted.min(usize::from(area.width - 2 * mx)) as u16;
+        if width < 2 || area.height < 2 {
+            return None;
+        }
+        let room = usize::from(area.height - 2 * my - 2);
+        Some(Space { width, room, pad: u16::from(width >= 6), margin: (mx, my) })
+    }
+
+    pub fn text_width(&self) -> usize {
+        usize::from(self.width - 2 - 2 * self.pad)
+    }
+
+    /// Centre a box `height` rows high: the box with its margin, and the box.
+    pub fn place(&self, area: Rect, height: u16) -> (Rect, Rect) {
+        let (mx, my) = self.margin;
+        let (outer_width, outer_height) = (self.width + 2 * mx, height + 2 * my);
+        let outer = Rect::new(
+            area.x + (area.width - outer_width) / 2,
+            area.y + area.height.saturating_sub(outer_height) / 2,
+            outer_width,
+            outer_height,
+        )
+        .intersection(area);
+        (outer, Rect::new(outer.x + mx, outer.y + my, self.width, height))
+    }
+}
+
+/// Shadow, background, double-line box and title.
+pub(crate) fn draw_box(buf: &mut Buffer, outer: Rect, rect: Rect, title: &str, style: Style) {
+    draw::shadow(buf, outer);
+    draw::clear(buf, outer, style);
+    draw::frame(buf, rect, style);
+    draw::title(buf, rect, title, style);
+}
+
+fn button_text(label: &str, default: bool) -> String {
+    if default { format!("{{ {label} }}") } else { format!("[ {label} ]") }
+}
+
+fn button_width(label: &str) -> usize {
+    text::width(&draw::mnemonic(label).0) + 4
+}
+
+/// Columns the buttons take side by side.
+pub(crate) fn buttons_width(buttons: &[String]) -> usize {
+    buttons.iter().map(|b| button_width(b) + 1).sum::<usize>().saturating_sub(1)
+}
+
+/// Buttons split into rows that fit `width` columns.
+pub(crate) fn button_rows(buttons: &[String], width: usize) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0;
+    for (i, b) in buttons.iter().enumerate() {
+        let w = button_width(b);
+        match rows.last_mut() {
+            Some(row) if used + 1 + w <= width => {
+                row.push(i);
+                used += 1 + w;
+            }
+            _ => {
+                rows.push(vec![i]);
+                used = w;
+            }
+        }
+    }
+    rows
+}
+
+/// Centre each row of buttons in the text column starting at (x, y).
+pub(crate) fn place_buttons(
+    buttons: &[String],
+    rows: Vec<Vec<usize>>,
+    x: u16,
+    y: u16,
+    width: usize,
+) -> Vec<(usize, Rect)> {
+    let mut places = Vec::new();
+    for (y, row) in (y..).zip(rows) {
+        let total: usize = row.iter().map(|&i| button_width(&buttons[i]) + 1).sum();
+        let mut bx = x + (width.saturating_sub(total - 1) / 2) as u16;
+        for i in row {
+            let left = width.saturating_sub(usize::from(bx - x));
+            let w = button_width(&buttons[i]).min(left) as u16;
+            places.push((i, Rect::new(bx, y, w, 1)));
+            bx += w + 1;
+        }
+    }
+    places
+}
+
+/// Button 0 wears the braces of the default.
+pub(crate) fn draw_buttons(
+    buf: &mut Buffer,
+    buttons: &[String],
+    places: &[(usize, Rect)],
+    focused: Option<usize>,
+    p: &Palette,
+) {
+    for &(i, r) in places {
+        let (style, hot) =
+            if focused == Some(i) { (p.current, p.current_hotkey) } else { (p.base, p.hotkey) };
+        let label = button_text(&buttons[i], i == 0);
+        draw::label(buf, r.x, r.y, &label, usize::from(r.width), style, hot);
+    }
+}
+
+/// The button with this hotkey.
+pub(crate) fn button_of(buttons: &[String], c: char) -> Option<usize> {
+    buttons.iter().position(|b| draw::hotkey_of(b).is_some_and(|h| draw::same_letter(h, c)))
 }
 
 /// Word wrap to `width`. Paths, and words that cannot fit, are cut in the middle.
@@ -142,14 +275,6 @@ fn progress_rows(verb: &str, p: &Progress, width: usize) -> Vec<Row<'static>> {
     .collect()
 }
 
-fn button_text(label: &str, default: bool) -> String {
-    if default { format!("{{ {label} }}") } else { format!("[ {label} ]") }
-}
-
-fn button_width(label: &str) -> usize {
-    text::width(&draw::mnemonic(label).0) + 4
-}
-
 impl Dialog {
     fn new(title: &str, body: Body, buttons: &[&str], warning: bool) -> Self {
         let focus = match body {
@@ -174,11 +299,7 @@ impl Dialog {
     /// A prompt, an input line pre-filled with `value`, and buttons. Enter in the
     /// input presses button 0.
     pub fn input(title: &str, prompt: &str, value: &str, buttons: &[&str]) -> Self {
-        let body = Body::Input {
-            prompt: prompt.to_owned(),
-            line: InputLine::new(value),
-            selected: !value.is_empty(),
-        };
+        let body = Body::Input { prompt: prompt.to_owned(), input: Prefilled::new(value) };
         Self::new(title, body, buttons, false)
     }
 
@@ -198,7 +319,7 @@ impl Dialog {
 
     fn press(&self, button: usize) -> DialogResult {
         let value = match &self.body {
-            Body::Input { line, .. } => line.text().to_owned(),
+            Body::Input { input, .. } => input.text().to_owned(),
             _ => String::new(),
         };
         DialogResult::Button(button, value)
@@ -244,11 +365,7 @@ impl Dialog {
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let has_input = matches!(self.body, Body::Input { .. });
                 if key.modifiers.contains(KeyModifiers::ALT) || !has_input {
-                    let hit = self
-                        .buttons
-                        .iter()
-                        .position(|b| draw::hotkey_of(b).is_some_and(|h| draw::same_letter(h, c)));
-                    if let Some(i) = hit {
+                    if let Some(i) = button_of(&self.buttons, c) {
                         return self.press(i);
                     }
                 } else if in_input {
@@ -262,56 +379,25 @@ impl Dialog {
     }
 
     fn edit(&mut self, key: KeyEvent) {
-        let Body::Input { line, selected, .. } = &mut self.body else {
-            return;
-        };
-        if !line.clone().key(key) {
-            return;
+        if let Body::Input { input, .. } = &mut self.body {
+            input.key(key);
         }
-        if std::mem::take(selected) {
-            match key.code {
-                KeyCode::Char(c) if c != 'y' || !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    line.clear();
-                }
-                KeyCode::Backspace | KeyCode::Delete => return line.clear(),
-                _ => {}
-            }
-        }
-        line.key(key);
     }
 
     pub fn paste(&mut self, pasted: &str) {
-        if let Body::Input { line, selected, .. } = &mut self.body {
-            if std::mem::take(selected) {
-                line.clear();
-            }
-            line.insert(pasted);
+        if let Body::Input { input, .. } = &mut self.body {
+            input.paste(pasted);
             self.focus = Focus::Input;
         }
     }
 
-    fn palette(&self) -> Palette {
-        if self.warning {
-            Palette {
-                base: theme::WARN,
-                hotkey: theme::WARN_HOTKEY,
-                current: theme::WARN_BUTTON_CURRENT,
-                current_hotkey: theme::WARN_BUTTON_CURRENT,
-            }
-        } else {
-            Palette {
-                base: theme::DIALOG,
-                hotkey: theme::DIALOG_HOTKEY,
-                current: theme::DIALOG_BUTTON_CURRENT,
-                current_hotkey: theme::DIALOG_BUTTON_CURRENT_HOTKEY,
-            }
-        }
+    fn palette(&self) -> &'static Palette {
+        if self.warning { &WARNING } else { &PLAIN }
     }
 
     /// Width of the box, borders included, before clipping to the screen.
     fn wanted_width(&self) -> usize {
-        let buttons: usize = self.buttons.iter().map(|b| button_width(b) + 1).sum();
-        let inner = buttons.saturating_sub(1).max(text::width(&self.title) + 2);
+        let inner = buttons_width(&self.buttons).max(text::width(&self.title) + 2);
         match &self.body {
             Body::Message(lines) => {
                 let inner = lines.iter().map(|l| text::width(l)).fold(inner, usize::max);
@@ -319,26 +405,6 @@ impl Dialog {
             }
             _ => (inner + 4).max(WIDE),
         }
-    }
-
-    /// Buttons split into rows that fit `width` columns.
-    fn button_rows(&self, width: usize) -> Vec<Vec<usize>> {
-        let mut rows: Vec<Vec<usize>> = Vec::new();
-        let mut used = 0;
-        for (i, b) in self.buttons.iter().enumerate() {
-            let w = button_width(b);
-            match rows.last_mut() {
-                Some(row) if used + 1 + w <= width => {
-                    row.push(i);
-                    used += 1 + w;
-                }
-                _ => {
-                    rows.push(vec![i]);
-                    used = w;
-                }
-            }
-        }
-        rows
     }
 
     /// Body rows cut down to `max`, never dropping the input line.
@@ -352,10 +418,10 @@ impl Dialog {
         };
         let mut rows = match &self.body {
             Body::Message(lines) => texts(lines, true),
-            Body::Input { prompt, line, selected } => {
+            Body::Input { prompt, input } => {
                 let mut rows = texts(std::slice::from_ref(prompt), false);
                 rows.truncate(max.saturating_sub(1));
-                rows.push(Row::Input(line, *selected));
+                rows.push(Row::Input(input));
                 rows
             }
             Body::Progress { verb, progress } => progress_rows(verb, progress, width),
@@ -365,48 +431,20 @@ impl Dialog {
     }
 
     fn layout(&self, area: Rect) -> Option<Layout<'_>> {
-        let mx = if area.width >= 24 { MARGIN.0 } else { 0 };
-        let my = if area.height >= 9 { MARGIN.1 } else { 0 };
-        let width = self.wanted_width().min(usize::from(area.width - 2 * mx)) as u16;
-        if width < 2 || area.height < 2 {
-            return None;
-        }
-        let room = usize::from(area.height - 2 * my - 2);
-        // One column of padding inside each border, when there is space for it.
-        let pad = u16::from(width >= 6);
-        let text_width = usize::from(width - 2 - 2 * pad);
-        let mut rows = self.button_rows(text_width);
+        let space = Space::new(area, self.wanted_width())?;
+        let (room, text_width) = (space.room, space.text_width());
+        let mut rows = button_rows(&self.buttons, text_width);
         rows.truncate(room);
         let spare = usize::from(room > rows.len() + 1);
         let body = self.body_rows(text_width, room - rows.len() - spare);
         let divided = !body.is_empty() && spare == 1;
         let height = (body.len() + usize::from(divided) + rows.len() + 2) as u16;
 
-        let (outer_width, outer_height) = (width + 2 * mx, height + 2 * my);
-        let outer = Rect::new(
-            area.x + (area.width - outer_width) / 2,
-            area.y + area.height.saturating_sub(outer_height) / 2,
-            outer_width,
-            outer_height,
-        )
-        .intersection(area);
-        let rect = Rect::new(outer.x + mx, outer.y + my, width, height);
-        let x = rect.x + 1 + pad;
-        let mut y = rect.y + 1 + body.len() as u16;
+        let (outer, rect) = space.place(area, height);
+        let x = rect.x + 1 + space.pad;
+        let y = rect.y + 1 + body.len() as u16;
         let divider = divided.then_some(y);
-        y += u16::from(divided);
-        let mut buttons = Vec::new();
-        for row in rows {
-            let total: usize = row.iter().map(|&i| button_width(&self.buttons[i]) + 1).sum();
-            let mut bx = x + (text_width.saturating_sub(total - 1) / 2) as u16;
-            for i in row {
-                let left = text_width.saturating_sub(usize::from(bx - x));
-                let w = button_width(&self.buttons[i]).min(left) as u16;
-                buttons.push((i, Rect::new(bx, y, w, 1)));
-                bx += w + 1;
-            }
-            y += 1;
-        }
+        let buttons = place_buttons(&self.buttons, rows, x, y + u16::from(divided), text_width);
         Some(Layout { outer, rect, body, x, width: text_width, divider, buttons })
     }
 
@@ -427,9 +465,8 @@ impl Dialog {
             self.focus = Focus::Button(i);
             return self.press(i);
         }
-        if let (Some(field), Body::Input { line, selected, .. }) = (field, &mut self.body) {
-            line.click(usize::from(at.x - field.x), usize::from(field.width));
-            *selected = false;
+        if let (Some(field), Body::Input { input, .. }) = (field, &mut self.body) {
+            input.click(usize::from(at.x - field.x), usize::from(field.width));
             self.focus = Focus::Input;
         }
         DialogResult::Open
@@ -440,14 +477,7 @@ impl Dialog {
         let layout = self.layout(area.intersection(buf.area))?;
         let Layout { outer, rect, x, width, .. } = layout;
         let p = self.palette();
-        draw::shadow(buf, outer);
-        draw::clear(buf, outer, p.base);
-        draw::frame(buf, rect, p.base);
-        let inner = usize::from(rect.width - 2);
-        if inner > 2 && !self.title.is_empty() {
-            let title = format!(" {} ", draw::shorten(&self.title, inner - 2));
-            draw::centered(buf, rect.x + 1, rect.y, inner, &title, p.base);
-        }
+        draw_box(buf, outer, rect, &self.title, p.base);
 
         let mut cursor = None;
         for (y, row) in (rect.y + 1..).zip(&layout.body) {
@@ -458,15 +488,8 @@ impl Dialog {
                 Row::Text { text, .. } => {
                     draw::put(buf, x, y, text, width, p.base);
                 }
-                Row::Input(line, selected) => {
-                    let field = Rect::new(x, y, width as u16, 1);
-                    let at = line.draw(field, buf, theme::DIALOG_INPUT);
-                    if *selected {
-                        // Show what typing will replace.
-                        let used = text::width(line.text()).min(width) as u16;
-                        let marked = Rect { width: used, ..field };
-                        buf.set_style(marked.intersection(buf.area), theme::MENU_CURRENT);
-                    }
+                Row::Input(input) => {
+                    let at = input.draw(Rect::new(x, y, width as u16, 1), buf);
                     if self.focus == Focus::Input {
                         cursor = at;
                     }
@@ -476,15 +499,11 @@ impl Dialog {
         if let Some(y) = layout.divider {
             draw::divider(buf, rect, y, p.base);
         }
-        for (i, r) in layout.buttons {
-            let (style, hot) = if self.focus == Focus::Button(i) {
-                (p.current, p.current_hotkey)
-            } else {
-                (p.base, p.hotkey)
-            };
-            let label = button_text(&self.buttons[i], i == 0);
-            draw::label(buf, r.x, r.y, &label, usize::from(r.width), style, hot);
-        }
+        let focused = match self.focus {
+            Focus::Button(i) => Some(i),
+            Focus::Input => None,
+        };
+        draw_buttons(buf, &self.buttons, &layout.buttons, focused, p);
         cursor
     }
 }

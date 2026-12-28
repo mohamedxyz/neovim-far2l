@@ -1,0 +1,101 @@
+//! Folders that are not on this computer's disks: inside archives, and on
+//! other machines by SSH. They have paths like any other folder, such as
+//! `/home/me/things.zip/src` and `ssh://me@host/var/log`.
+
+mod archive;
+mod files;
+mod job;
+mod place;
+mod sftp;
+
+use anyhow::Result;
+use files::Files;
+use nfar_core::{FileEntry, JobEvent, JobRequest};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use tempfile::TempPath;
+
+pub use place::Place;
+
+/// Whether a file with this name can be entered like a folder.
+pub fn is_archive(name: &OsStr) -> bool {
+    archive::is_archive(name)
+}
+
+/// Whether a path is inside an archive or on another machine. Looks at the
+/// local disk, but never at the network.
+pub fn is_virtual(path: &Path) -> bool {
+    !matches!(Place::of(path), Place::Local)
+}
+
+/// Stops the job when told to. Dropping it does not.
+#[derive(Debug, Clone)]
+pub struct VfsJob {
+    cancel: Arc<AtomicBool>,
+}
+
+impl VfsJob {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Open archives and connections, kept for the next time. Cheap to clone. All
+/// calls but `start` block, possibly for as long as a network needs, so they
+/// belong on a background thread.
+#[derive(Clone, Default)]
+pub struct Vfs {
+    archives: Arc<archive::Archives>,
+    machines: Arc<sftp::Machines>,
+}
+
+impl Vfs {
+    /// Like `nfar_fs::read_dir`: with `..` first, folders before files is up to `sort`.
+    pub fn read_dir(&self, dir: &Path, hidden: bool) -> Result<Vec<FileEntry>> {
+        let (files, inner) = self.files(dir)?;
+        files::read_dir(&*files, &inner, hidden)
+    }
+
+    /// The home folder on a machine, as `ssh://…`. `target` is what `ssh` takes:
+    /// `host`, `user@host`, an alias from its settings, any of them with `:port`.
+    pub fn home(&self, target: &str) -> Result<PathBuf> {
+        self.machines.home(target)
+    }
+
+    /// A copy on the local disk, with the same ending so that programs know what it is.
+    pub fn fetch(&self, path: &Path) -> Result<TempPath> {
+        let (files, inner) = self.files(path)?;
+        files::fetch(&*files, &inner, path)
+    }
+
+    /// Replace `path` with the content of a local file, all or nothing.
+    pub fn store(&self, local: &Path, path: &Path) -> Result<()> {
+        let (files, inner) = self.files(path)?;
+        files::store(&*files, local, &inner)
+    }
+
+    pub fn make_folder(&self, path: &Path) -> Result<()> {
+        let (files, inner) = self.files(path)?;
+        Ok(files.make_dir(&inner)?)
+    }
+
+    /// Copy, move or wipe where at least one side is virtual, with the same events and
+    /// the same rules for destinations and conflicts as a local job.
+    pub fn start(&self, request: JobRequest, events: Sender<JobEvent>) -> VfsJob {
+        let cancel = Arc::new(AtomicBool::new(false));
+        job::start(self.clone(), request, events, cancel.clone());
+        VfsJob { cancel }
+    }
+
+    /// Whatever is behind a path, and the path in there.
+    fn files(&self, path: &Path) -> Result<(Arc<dyn Files>, Vec<u8>)> {
+        Ok(match Place::of(path) {
+            Place::Local => (Arc::new(files::Disk), path.as_os_str().as_encoded_bytes().to_vec()),
+            Place::Archive { file, inner } => (self.archives.open(&file)?, inner),
+            Place::Machine { target, path } => (self.machines.connect(&target)?, path),
+        })
+    }
+}

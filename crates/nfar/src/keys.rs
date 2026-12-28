@@ -8,7 +8,7 @@ type Key = (KeyModifiers, KeyCode);
 type Action = (Command, Option<Side>);
 
 /// Every name that may be bound, and what the bottom row calls it.
-const COMMANDS: [(&str, Action, &str); 46] = {
+const COMMANDS: [(&str, Action, &str); 49] = {
     use Command::*;
     const LEFT: Option<Side> = Some(Side::Left);
     const RIGHT: Option<Side> = Some(Side::Right);
@@ -58,12 +58,15 @@ const COMMANDS: [(&str, Action, &str); 46] = {
         ("diff", (Diff, None), "Diff"),
         ("bulk_rename", (BulkRename, None), "Names"),
         ("switch_editor", (SwitchEditor, None), "Editor"),
+        ("quick_view", (QuickView, None), "Quick"),
+        ("undo", (Undo, None), "Undo"),
+        ("connect", (Connect, None), "SSH"),
         ("bookmark", (Bookmark, None), "Bookmk"),
     ]
 };
 
 /// Where a command has several keys, the one to show comes first.
-const DEFAULTS: [(&str, &str); 46] = [
+const DEFAULTS: [(&str, &str); 49] = [
     ("f1", "help"),
     ("f2", "user_menu"),
     ("f3", "view"),
@@ -108,6 +111,9 @@ const DEFAULTS: [(&str, &str); 46] = [
     ("alt-f12", "folders"),
     ("ctrl-g", "folders"),
     ("ctrl-d", "bookmark"),
+    ("ctrl-q", "quick_view"),
+    ("ctrl-z", "undo"),
+    ("alt-s", "connect"),
     ("alt-g", "changes"),
     ("alt-d", "diff"),
     ("shift-f6", "bulk_rename"),

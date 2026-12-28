@@ -77,6 +77,9 @@ pub const MENU: Style = style(Far::White, Far::Cyan);
 pub const MENU_HOTKEY: Style = style(Far::Yellow, Far::Cyan);
 pub const MENU_CURRENT: Style = style(Far::White, Far::Black);
 pub const MENU_CURRENT_HOTKEY: Style = style(Far::Yellow, Far::Black);
+/// Quieter text in a list: details and hints.
+pub const MENU_DIM: Style = style(Far::LightGrey, Far::Cyan);
+pub const MENU_CURRENT_DIM: Style = style(Far::Cyan, Far::Black);
 pub const MENU_BAR: Style = style(Far::Black, Far::Cyan);
 pub const DIALOG: Style = style(Far::Black, Far::LightGrey);
 pub const DIALOG_HOTKEY: Style = style(Far::Yellow, Far::LightGrey);
@@ -94,4 +97,11 @@ pub const CLOCK: Style = style(Far::Black, Far::Cyan);
 pub const PANEL_DIR: Style = style(Far::White, Far::Blue);
 pub const PANEL_EXEC: Style = style(Far::LightGreen, Far::Blue);
 pub const PANEL_HIDDEN: Style = style(Far::Cyan, Far::Blue);
+/// Git's marks beside file names; a conflict stands out wherever it is.
+pub const MARK_CONFLICT: Style = style(Far::White, Far::Red);
+pub const MARK_MODIFIED: Style = style(Far::Yellow, Far::Blue);
+pub const MARK_STAGED: Style = style(Far::LightGreen, Far::Blue);
+pub const MARK_UNTRACKED: Style = style(Far::LightGrey, Far::Blue);
+/// Light grey would fade into the cursor bar.
+pub const MARK_UNTRACKED_CURSOR: Style = style(Far::White, Far::Cyan);
 pub const SHADOW: Style = style(Far::DarkGrey, Far::Black);

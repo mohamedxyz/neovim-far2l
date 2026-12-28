@@ -1,4 +1,4 @@
-use crate::draw;
+use crate::{draw, theme};
 use nfar_core::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, text};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use std::cell::Cell;
@@ -104,6 +104,10 @@ impl InputLine {
         true
     }
 
+    pub(crate) fn at_end(&self) -> bool {
+        self.cursor == self.text.len()
+    }
+
     /// The first byte to show in a field `width` columns wide.
     fn scrolled(&self, width: usize) -> usize {
         let kept = self.scroll.get();
@@ -151,5 +155,61 @@ impl InputLine {
             left -= w;
             self.cursor += g.len();
         }
+    }
+}
+
+/// A dialog's input line. A prefilled value starts selected: typing replaces it.
+#[derive(Debug, Clone)]
+pub(crate) struct Prefilled {
+    line: InputLine,
+    selected: bool,
+}
+
+impl Prefilled {
+    pub fn new(value: &str) -> Self {
+        Prefilled { line: InputLine::new(value), selected: !value.is_empty() }
+    }
+
+    pub fn text(&self) -> &str {
+        self.line.text()
+    }
+
+    pub fn key(&mut self, key: KeyEvent) {
+        if !self.line.clone().key(key) {
+            return;
+        }
+        if std::mem::take(&mut self.selected) {
+            match key.code {
+                KeyCode::Char(c) if c != 'y' || !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.line.clear();
+                }
+                KeyCode::Backspace | KeyCode::Delete => return self.line.clear(),
+                _ => {}
+            }
+        }
+        self.line.key(key);
+    }
+
+    pub fn paste(&mut self, pasted: &str) {
+        if std::mem::take(&mut self.selected) {
+            self.line.clear();
+        }
+        self.line.insert(pasted);
+    }
+
+    pub fn click(&mut self, column: usize, width: usize) {
+        self.line.click(column, width);
+        self.selected = false;
+    }
+
+    pub fn draw(&self, field: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let cursor = self.line.draw(field, buf, theme::DIALOG_INPUT);
+        if self.selected {
+            // Show what typing will replace.
+            let used = text::width(self.line.text()).min(usize::from(field.width)) as u16;
+            let marked = Rect { width: used, ..field };
+            buf.set_style(marked.intersection(buf.area), theme::MENU_CURRENT);
+        }
+        cursor
     }
 }

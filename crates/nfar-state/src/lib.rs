@@ -7,7 +7,7 @@ mod places;
 mod shell;
 
 use anyhow::Result;
-use data::{Change, Data};
+use data::{Change, Data, Trusted};
 use nfar_core::{SortMode, ViewMode};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -122,11 +122,14 @@ impl State {
     }
 
     /// Whether the user has allowed this file, with exactly this content, to offer commands.
-    pub fn trusts(&self, _file: &Path, _content: &[u8]) -> bool {
-        false
+    pub fn trusts(&self, file: &Path, content: &[u8]) -> bool {
+        let wanted = Trusted::new(file, content);
+        self.data.trusted.iter().any(|t| t.same_file(file) && t.sha256 == wanted.sha256)
     }
 
-    pub fn trust(&mut self, _file: &Path, _content: &[u8]) {}
+    pub fn trust(&mut self, file: &Path, content: &[u8]) {
+        self.change(Change::Trust(Trusted::new(file, content)));
+    }
 
     /// Folders matching every word of `query` (any case), bookmarks first, then by a
     /// mix of how often and how recently they were visited. Touches no disk.

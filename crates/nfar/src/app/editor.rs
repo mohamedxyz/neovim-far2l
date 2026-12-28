@@ -22,6 +22,12 @@ pub(super) enum Purpose {
     Temporary {
         _file: TempPath,
     },
+    /// A copy of a file on another machine, sent back if it has changed.
+    Remote {
+        copy: TempPath,
+        origin: PathBuf,
+        was: Vec<u8>,
+    },
     Compare {
         _older: TempPath,
     },
@@ -46,6 +52,9 @@ impl App {
         if let Some(file) = self.config.choose.clone().filter(|_| !view) {
             let picked = self.panel().targets();
             let files = picked.iter().filter(|p| !p.is_dir()).cloned().collect::<Vec<_>>();
+            if self.only_here("Cannot pick this") {
+                return;
+            }
             if !files.is_empty() {
                 return self.choose(&file, &files);
             }
@@ -55,6 +64,10 @@ impl App {
             return self.enter();
         }
         let path = self.panel().dir.join(&entry.name);
+        if self.is_elsewhere(self.active) {
+            let want = if view { elsewhere::Want::View } else { elsewhere::Want::Edit };
+            return self.fetch(path, want);
+        }
         if entry.kind == nfar_core::FileKind::Other {
             return self.error("Cannot open", "This is a device, pipe or socket, not a file.");
         }
@@ -104,6 +117,24 @@ impl App {
         }
     }
 
+    pub(super) fn view_copy(&mut self, copy: TempPath) {
+        let path = copy.to_path_buf();
+        let purpose = Purpose::Temporary { _file: copy };
+        let how = Opening { view_only: true, start: StartAt::Top, compare_with: None, purpose };
+        self.start_editor(path, how);
+    }
+
+    pub(super) fn edit_copy(&mut self, copy: TempPath, origin: PathBuf) {
+        let was = match std::fs::read(&copy) {
+            Ok(was) => was,
+            Err(e) => return self.error("Cannot read the copy", e),
+        };
+        let path = copy.to_path_buf();
+        let purpose = Purpose::Remote { copy, origin, was };
+        let how = Opening { view_only: false, start: StartAt::Top, compare_with: None, purpose };
+        self.start_editor(path, how);
+    }
+
     /// The shell's output in the viewer, to search it and copy from it.
     pub(super) fn shell_output(&mut self) {
         match &self.shell {
@@ -117,6 +148,9 @@ impl App {
 
     /// The file next to its last committed version.
     pub(super) fn compare(&mut self, path: PathBuf) {
+        if self.only_here("Cannot compare") {
+            return;
+        }
         let older = match nfar_git::last_committed(&path) {
             Ok(older) => older,
             Err(e) => return self.error("Cannot compare", format!("{e:#}")),
@@ -158,7 +192,7 @@ impl App {
                 file: Some(path.clone()),
                 start: how.start,
                 compare_with: how.compare_with,
-                cwd: self.panel().dir.clone(),
+                cwd: self.local_dir(),
                 width,
                 height: if far_keys { body } else { self.size.height.max(1) },
             },
@@ -229,6 +263,12 @@ impl App {
         {
             self.back_from_editor(editor.file.as_deref());
             match (status, editor.purpose) {
+                // Also after a crash: what was saved until then counts.
+                (_, Purpose::Remote { copy, origin, was })
+                    if std::fs::read(&copy).is_ok_and(|now| now != was) =>
+                {
+                    self.store(copy, origin)
+                }
                 (Status::Failed(message), _) => self.error("Neovim stopped", message),
                 (_, Purpose::Names { dir, before, list }) => self.names_edited(dir, before, list),
                 _ => {}
@@ -263,6 +303,9 @@ impl App {
     // ---- renaming in bulk ----
 
     pub(super) fn bulk_rename(&mut self) {
+        if self.only_here("Cannot edit the names") {
+            return;
+        }
         let panel = self.panel();
         let entries = panel.entries.iter().filter(|e| !e.is_parent());
         let before: Vec<OsString> = entries
@@ -340,16 +383,26 @@ impl App {
         self.edit_names(dir, before, after);
     }
 
-    pub(super) fn rename_many(&mut self, dir: &Path, renames: &Renames) {
-        if let Err(e) = nfar_fs::rename_many(dir, renames) {
-            self.error("Cannot rename", format!("{e:#}"));
-        } else {
+    pub(super) fn rename_many(&mut self, dir: PathBuf, renames: Renames) {
+        if self.apply_renames(&dir, &renames) {
+            self.done(undo::Step::Renamed(dir, renames));
+        }
+    }
+
+    /// Whether it worked.
+    pub(super) fn apply_renames(&mut self, dir: &Path, renames: &Renames) -> bool {
+        let result = nfar_fs::rename_many(dir, renames);
+        if result.is_ok() {
             for panel in self.panels.iter_mut().filter(|p| p.dir == dir) {
                 panel.selected.clear();
             }
         }
         self.reread(Side::Left);
         self.reread(Side::Right);
+        if let Err(e) = &result {
+            self.error("Cannot rename", format!("{e:#}"));
+        }
+        result.is_ok()
     }
 }
 

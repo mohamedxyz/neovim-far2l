@@ -144,7 +144,7 @@ fn top_menu() {
     for _ in 0..3 {
         m.key(key(K::Up));
     }
-    assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::Wipe, None));
+    assert_eq!(m.key(key(K::Enter)), MenuResult::Chosen(Command::Undo, None));
     // Esc closes the drop-down, then the bar. Bar letters open menus.
     assert_eq!(m.key(key(K::Esc)), MenuResult::Open);
     assert_eq!(m.key(key(K::Char('o'))), MenuResult::Open);
@@ -152,6 +152,65 @@ fn top_menu() {
     m.key(key(K::Esc));
     assert_eq!(m.key(key(K::Esc)), MenuResult::Closed);
     assert_eq!(TopMenu::new(Side::Left).key(key(K::F(10))), MenuResult::Closed);
+}
+
+#[test]
+fn commands_menu_finds_things() {
+    let commands = || {
+        let mut m = TopMenu::new(Side::Left);
+        m.key(key(K::Right));
+        m.key(key(K::Right));
+        m
+    };
+    for (letter, command) in [
+        ('f', Command::FindFile),
+        ('i', Command::SearchText),
+        ('l', Command::Folders),
+        ('b', Command::Bookmark),
+    ] {
+        assert_eq!(commands().key(key(K::Char(letter))), MenuResult::Chosen(command, None));
+    }
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    let shortcuts = vec![(Command::Folders, None, "Ctrl-G".into())];
+    commands().with_shortcuts(shortcuts).draw(area, &mut buf);
+    let rows = text_of(&buf);
+    let at = |label| rows.iter().position(|r| r.contains(label)).unwrap();
+    let first = at("Find a file");
+    let wanted = [
+        ("Find a file", "Ctrl-P"),
+        ("Search in files", "Alt-F7"),
+        ("Folders", "Ctrl-G"),
+        ("Bookmark this folder", "Ctrl-D"),
+    ];
+    for (i, (label, shortcut)) in wanted.into_iter().enumerate() {
+        assert_eq!(at(label), first + i);
+        assert!(rows[first + i].contains(shortcut), "{}", rows[first + i]);
+    }
+}
+
+/// Every item of the longest menu can be reached and clicked on a low screen.
+#[test]
+fn low_menus_scroll() {
+    let area = Rect::new(0, 0, 80, 10);
+    let mut m = TopMenu::new(Side::Left);
+    m.key(key(K::Right));
+    m.key(key(K::Right));
+    let mut buf = Buffer::empty(area);
+    let mut seen = |m: &TopMenu| {
+        buf.reset();
+        m.draw(area, &mut buf);
+        text_of(&buf).join("\n")
+    };
+    let top = seen(&m);
+    assert!(top.contains("User menu") && top.contains('▼') && !top.contains('▲'), "{top}");
+    m.key(key(K::End));
+    let bottom = seen(&m);
+    assert!(bottom.contains("Go to root") && bottom.contains('▲') && !bottom.contains('▼'));
+    let y = bottom.lines().position(|r| r.contains("Go to root")).unwrap() as u16;
+    let x = bottom.lines().nth(usize::from(y)).unwrap().find("Go to").unwrap() as u16;
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(m.mouse(area, click), MenuResult::Chosen(Command::GoRoot, None));
 }
 
 #[test]

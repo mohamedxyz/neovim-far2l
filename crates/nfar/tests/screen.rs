@@ -81,6 +81,11 @@ impl App {
         } else {
             command.env("SHELL", "/bin/sh");
         }
+        // A stand-in that needs no network; see `ssh_server`.
+        let ssh = root.path().join("ssh");
+        if ssh.exists() {
+            command.env("NFAR_SSH", ssh);
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         let child = pty.slave.spawn_command(command).unwrap();
@@ -525,6 +530,8 @@ fn jobs_run_in_the_background_and_queue_up() {
     let copy = app.path("right/a.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
     app.wait_gone("has a question");
+    // Quitting any earlier would ask about the job.
+    app.wait_gone("% ");
     app.quit();
 }
 
@@ -689,7 +696,7 @@ fn searches_in_files_and_opens_at_the_line() {
     app.send("needle\r");
     app.wait("3 lines");
     app.wait("let needle = 1;");
-    assert!(!app.text().contains("built"), "{}", app.text());
+    assert!(!app.text().contains("built/"), "{}", app.text());
     // Enter on every hit: the editor comes up, and the list is back afterwards.
     app.send("\r");
     app.wait("Line ");
@@ -716,14 +723,14 @@ fn search_puts_the_cursor_on_the_match() {
     app.send(CTRL_F);
     app.wait("Search in files");
     app.send("let needle\r");
-    app.wait("1 lines");
+    app.wait("1 line in");
     app.send("\r");
     app.wait("Line 2/3");
     app.wait("Col 5");
     app.send(F10);
-    app.wait("1 lines");
+    app.wait("1 line in");
     app.send("\x1b");
-    app.wait_gone("1 lines");
+    app.wait_gone("1 line in");
     app.quit();
 }
 
@@ -754,6 +761,7 @@ fn remembers_folders_commands_and_sorting() {
     app.send("\x05");
     app.wait("echo remember-me");
     app.send("\x1b");
+    app.wait_gone("echo remember-me");
     app.send(CTRL_G);
     app.wait("Folders");
     app.wait("bookmark");
@@ -797,5 +805,362 @@ fn leaves_word_of_the_last_folder() {
     app.until("the folder", || left_title(&app).contains("sub"));
     let root = app.quit();
     let sub = root.path().join("left/sub");
-    assert_eq!(fs::read_to_string(&file).unwrap(), sub.to_str().unwrap());
+    assert_eq!(PathBuf::from(fs::read_to_string(&file).unwrap()), sub);
+}
+
+const F12: &str = "\x1b[24~";
+const ALT_D: &str = "\x1bd";
+const ALT_G: &str = "\x1bg";
+const CTRL_Q: &str = "\x11";
+const CTRL_Z: &str = "\x1a";
+const SHIFT_F6: &str = "\x1b[17;2~";
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(["-c", "init.defaultBranch=main", "-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+}
+
+fn repository(root: &Path) {
+    let left = root.join("left");
+    git(&left, &["init", "-q"]);
+    git(&left, &["add", "."]);
+    git(&left, &["commit", "-qm", "first"]);
+    fs::write(left.join("a.txt"), "changed\n").unwrap();
+    fs::write(left.join("new.txt"), "new\n").unwrap();
+}
+
+#[test]
+fn git_shows_in_the_panels_and_compares() {
+    let mut app = App::start_with(&[], repository);
+    app.wait(" main * ");
+    app.until("the marks", || {
+        let text = app.text();
+        let marked = |name: &str, mark| {
+            text.lines().any(|l| l.contains(name) && l.split('│').next().unwrap().contains(mark))
+        };
+        marked("a.txt", '*') && marked("new.txt", '?') && !marked("b.txt", '*')
+    });
+    // A commit from the shell shows when the panels come back.
+    app.send(ALT_G);
+    app.wait("modified");
+    app.wait("Tab goes there");
+    app.send("a.t");
+    app.wait_gone("new.txt  ");
+    app.send("\r");
+    app.wait("alpha");
+    app.wait("changed");
+    app.send(F10);
+    app.wait("modified");
+    app.send("\x1b");
+    app.wait_gone("modified");
+    // The cursor is on the file that was picked.
+    app.send(ALT_D);
+    app.wait("alpha");
+    app.send(F10);
+    app.wait("5Copy");
+    app.send("git checkout -q a.txt\r");
+    app.wait_gone("║");
+    app.wait("║");
+    app.until("the marks to go", || {
+        !app.text().lines().any(|l| l.contains("a.txt") && l.contains('*'))
+    });
+    app.quit();
+}
+
+#[test]
+fn the_editor_stays_open_behind_the_panels() {
+    let mut app = App::start(&[]);
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("alpha");
+    app.send("iNOTSAVED ");
+    app.wait("NOTSAVED alpha");
+    app.send(F12);
+    app.wait("5Copy");
+    // Another file goes to the same Neovim.
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("beta");
+    app.send(F12);
+    app.wait("5Copy");
+    app.send(F12);
+    app.wait("beta");
+    app.send(F12);
+    app.wait("5Copy");
+    app.send(F10);
+    app.wait("Not saved, and will be lost: a.txt");
+    // Enter means No here.
+    app.send("\r");
+    app.wait_gone("Not saved");
+    app.send(F12);
+    app.wait("beta");
+    app.send(":buffer 1\r");
+    app.wait("NOTSAVED alpha");
+    app.send(F2);
+    let file = app.path("left/a.txt");
+    app.until("the file to be saved", || fs::read(&file).unwrap() == b"NOTSAVED alpha\n");
+    app.send(F10);
+    app.wait("5Copy");
+    app.quit();
+}
+
+#[test]
+fn renames_in_bulk_and_takes_it_back() {
+    let mut app = App::start(&[]);
+    app.send(SHIFT_F6);
+    app.wait("a.txt");
+    app.wait("6");
+    app.wait_gone("5Copy");
+    // Swap the two by editing: a.txt becomes b.txt and the other way round.
+    app.send(":%s/^a/X/ | %s/^b/a/ | %s/^X/b/\r");
+    app.until("the edit", || {
+        let text = app.text();
+        text.find("b.txt").is_some_and(|b| text.find("a.txt").is_some_and(|a| b < a))
+    });
+    app.send(F2);
+    app.send(F10);
+    app.wait("Rename 2");
+    app.wait("a.txt  →  b.txt");
+    app.send("\r");
+    let (a, b) = (app.path("left/a.txt"), app.path("left/b.txt"));
+    app.until("the new names", || {
+        fs::read(&a).is_ok_and(|t| t == b"beta\n") && fs::read(&b).is_ok_and(|t| t == b"alpha\n")
+    });
+    app.wait_gone("Rename 2");
+
+    app.send(CTRL_Z);
+    app.wait("Undo");
+    app.wait("and 1 more");
+    app.send("\r");
+    app.until("the old names", || {
+        fs::read(&a).is_ok_and(|t| t == b"alpha\n") && fs::read(&b).is_ok_and(|t| t == b"beta\n")
+    });
+
+    // Two equal names are refused, with a way back to the text.
+    app.send(SHIFT_F6);
+    app.wait_gone("5Copy");
+    app.wait("a.txt");
+    app.send(":%s/^a/b/\r");
+    app.wait_gone("a.txt");
+    app.send(F2);
+    app.send(F10);
+    app.wait("Cannot rename");
+    app.send("\x1b");
+    app.wait_gone("Cannot rename");
+    assert_eq!(fs::read(&a).unwrap(), b"alpha\n");
+    app.quit();
+}
+
+#[test]
+fn a_move_can_be_taken_back() {
+    let mut app = App::start(&[]);
+    app.send(DOWN);
+    app.send(F6);
+    app.wait("Rename or move");
+    app.send("\r");
+    let (here, there) = (app.path("left/a.txt"), app.path("right/a.txt"));
+    app.until("the move", || there.exists() && !here.exists());
+    app.wait_job();
+    app.send(CTRL_Z);
+    app.wait("Undo");
+    app.send("\r");
+    app.until("the way back", || here.exists() && !there.exists());
+    app.wait_job();
+    app.send(CTRL_Z);
+    app.wait("Nothing to undo");
+    app.send("\r");
+    app.wait_gone("Nothing to undo");
+    app.quit();
+}
+
+#[test]
+fn project_commands_run_only_once_allowed() {
+    let mut app = App::start_with(&[], |root| {
+        let menu = "[[menu]]\ntitle = \"Leave a trace\"\ncommand = \"echo hi > trace.txt\"\n";
+        fs::write(root.join("left/.nfar.toml"), menu).unwrap();
+    });
+    let trace = app.path("left/trace.txt");
+    app.send(F2);
+    app.wait("Project menu");
+    // Enter only shows the file.
+    app.send("\r");
+    app.wait("echo hi");
+    app.send(F3);
+    app.wait("5Copy");
+    app.send(F2);
+    app.wait("Project menu");
+    app.send("n");
+    app.wait("The menu is empty");
+    app.send("\r");
+    app.wait_gone("The menu is empty");
+    assert!(!trace.exists());
+
+    app.send(F2);
+    app.wait("Project menu");
+    app.send("a");
+    app.wait("Leave a trace");
+    app.send("\r");
+    app.until("the trace", || trace.exists());
+    app.wait("5Copy");
+    app.wait("║");
+
+    // Allowed for good, but only as it was.
+    app.send(F2);
+    app.wait("Leave a trace");
+    app.send("\x1b");
+    app.wait_gone("Leave a trace");
+    let menu = "[[menu]]\ntitle = \"Other\"\ncommand = \"echo other\"\n";
+    fs::write(app.path("left/.nfar.toml"), menu).unwrap();
+    app.send(F2);
+    app.wait("Project menu");
+    app.send("\x1b");
+    app.wait_gone("Project menu");
+    app.quit();
+}
+
+#[test]
+fn quick_view_follows_the_cursor() {
+    let mut app = App::start(&[]);
+    app.send(CTRL_Q);
+    app.send(DOWN);
+    app.wait("alpha");
+    app.send(DOWN);
+    app.wait("beta");
+    app.wait_gone("alpha");
+    app.send("\t");
+    app.wait_gone("beta");
+    app.quit();
+}
+
+/// `tar` comes with every system, Windows included.
+fn tar(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("tar").args(args).current_dir(dir).status();
+    assert!(done.unwrap().success());
+}
+
+#[test]
+fn archives_open_like_folders() {
+    let mut app = App::start_with(&[], |root| {
+        let left = root.join("left");
+        fs::create_dir(left.join("inside")).unwrap();
+        fs::write(left.join("inside/deep.txt"), "from the deep\n").unwrap();
+        tar(&left, &["czf", "c.tar.gz", "inside", "a.txt"]);
+        fs::remove_dir_all(left.join("inside")).unwrap();
+    });
+    app.wait("c.tar.gz");
+    app.send("\x1b[F\r");
+    app.until("the archive", || left_title(&app).contains("c.tar.gz"));
+    app.wait("inside");
+    app.send(DOWN);
+    app.send("\r");
+    app.wait("deep.txt");
+    app.send(DOWN);
+    app.send(F3);
+    app.wait("from the deep");
+    app.send(F10);
+    app.wait("5Copy");
+    app.send(SHIFT_F8);
+    app.wait("Archives can only be read");
+    app.send("\r");
+    app.wait_gone("Archives can only be read");
+    app.send(F5);
+    app.wait("Copy deep.txt");
+    app.send("\r");
+    let copy = app.path("right/deep.txt");
+    app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"from the deep\n"));
+    app.wait_job();
+    // Out again, with the cursor on where we came from.
+    app.send("\x1b[H\r");
+    app.wait_gone("deep.txt          │                   ║║");
+    app.until("the top of the archive", || !left_title(&app).contains("inside"));
+    app.send("\x1b[H\r");
+    app.until("the folder", || !left_title(&app).contains("c.tar.gz"));
+    app.wait("b.txt");
+    app.quit();
+}
+
+/// An `ssh` that runs OpenSSH's file server right here. False if there is none.
+#[cfg(unix)]
+fn ssh_server(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let places = [
+        "/usr/lib/openssh/sftp-server",
+        "/usr/libexec/sftp-server",
+        "/usr/libexec/openssh/sftp-server",
+        "/usr/lib/ssh/sftp-server",
+    ];
+    let Some(server) = places.iter().find(|p| Path::new(p).exists()) else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no sftp-server");
+        return false;
+    };
+    let far = root.join("far");
+    fs::create_dir(&far).unwrap();
+    fs::write(far.join("remote.txt"), "far away\n").unwrap();
+    let ssh = root.join("ssh");
+    let script = format!("#!/bin/sh\ncd '{}' && exec {server}\n", far.display());
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn works_on_other_machines() {
+    let mut there = false;
+    let mut app = App::start_with(&[], |root| there = ssh_server(root));
+    if !there {
+        return;
+    }
+    app.send("\x1bs");
+    app.wait("Connect by SSH");
+    app.send("me@example\r");
+    app.wait("remote.txt");
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iNOT ");
+    app.wait("NOT far away");
+    app.send(F2);
+    app.send(F10);
+    app.wait("5Copy");
+    let remote = app.path("far/remote.txt");
+    app.until("the edit to arrive", || fs::read(&remote).is_ok_and(|t| t == b"NOT far away\n"));
+
+    app.send(F5);
+    app.wait("Copy remote.txt");
+    app.send("\r");
+    let copy = app.path("right/remote.txt");
+    app.until("the download", || fs::read(&copy).is_ok_and(|t| t == b"NOT far away\n"));
+    app.wait_job();
+
+    app.send(F7);
+    app.wait("Create the folder");
+    app.send("made\r");
+    app.until("the folder", || app.path("far/made").is_dir());
+    app.wait("made ");
+
+    // And from here to there.
+    app.send("\t\x1b[F");
+    app.send(F6);
+    app.wait("move remote.txt");
+    app.send("\r");
+    app.wait("already exists");
+    app.send("\x1b");
+    app.wait_gone("already exists");
+    app.wait_job();
+    assert!(copy.exists());
+
+    app.send("\t\x1b[F");
+    app.send(SHIFT_F8);
+    app.wait("for good");
+    app.send("w");
+    app.until("the file to go", || !remote.exists());
+    app.wait_job();
+    app.quit();
 }
