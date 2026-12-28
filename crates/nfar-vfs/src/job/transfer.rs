@@ -303,7 +303,31 @@ impl Job {
         self.progress.files_total += total.0;
         self.progress.bytes_total = self.progress.bytes_total.saturating_add(total.1);
 
-        let into = to.is_folder(dest);
+        // Only an answer says that there is no folder: taking a lost connection
+        // for that would pour a folder's content into the destination itself.
+        let into = loop {
+            self.check()?;
+            match to.files.stat(dest) {
+                Ok(found) => {
+                    let kind = found.kind;
+                    break matches!(kind, ItemKind::Folder | ItemKind::Link { to_folder: true });
+                }
+                // A path through a file, or a name that cannot be, is one too.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    break false;
+                }
+                Err(e) => {
+                    if !self.error_at(to.shown(dest), e)? {
+                        return Ok(());
+                    }
+                }
+            }
+        };
         let make = !into && folder;
         if make {
             while to.files.stat(dest).is_ok() {

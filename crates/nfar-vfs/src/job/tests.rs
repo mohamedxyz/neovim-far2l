@@ -164,6 +164,7 @@ impl Files for Memory {
 
     fn stat(&self, path: &[u8]) -> io::Result<Item> {
         let mut state = self.0.lock().unwrap();
+        Self::trip(&mut state, "stat", path)?;
         // Looking for another job's temporary file, by the folder it would be in.
         if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
             Self::trip(&mut state, "probe", &path[..at.max(1)])?;
@@ -1147,4 +1148,25 @@ fn a_folder_that_takes_no_marker_has_the_ones_below_looked_at() {
     let report = world.run(copy("ssh://h/s", "ssh://me@h/s/p"), &[], &[]);
     assert_eq!(report.errors, [INTO_ITSELF]);
     assert_eq!(world.machine.paths(), before);
+}
+
+#[test]
+fn a_destination_that_cannot_be_looked_at_is_not_taken_for_a_new_name() {
+    let nodes = [("/proj", Node::Folder), ("/proj/readme", file("r"))];
+    for answer in [ErrorReply::Retry, ErrorReply::Skip] {
+        let world = World::new(&nodes);
+        world.other.0.lock().unwrap().nodes.insert(b"/existing".to_vec(), Node::Folder);
+        world.other.fail("stat", "/existing", 1);
+        let report = world.run(moving("ssh://h/proj", "ssh://o/existing"), &[], &[answer]);
+        assert_eq!(report.errors, ["stat failed"]);
+        if answer == ErrorReply::Retry {
+            assert_eq!(
+                world.other.paths(),
+                ["/", "/existing", "/existing/proj", "/existing/proj/readme"]
+            );
+        } else {
+            assert_eq!(world.other.paths(), ["/", "/existing"]);
+            assert!(world.machine.has("/proj/readme"));
+        }
+    }
 }
