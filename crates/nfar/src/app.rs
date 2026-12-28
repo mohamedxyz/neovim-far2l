@@ -1,7 +1,10 @@
+mod editor;
 mod find;
+mod git;
+mod project;
 
 use crate::color::Depth;
-use crate::config::{Config, expand_home, home, normalize};
+use crate::config::{Config, MenuItem, ProjectMenu, expand_home, home, normalize};
 use crate::keys::{self, Keymap};
 use anyhow::{Context, Result};
 use crossterm::{
@@ -12,11 +15,13 @@ use crossterm::{
     },
     execute,
 };
+use editor::Editor;
 use nfar_core::{
     CellGrid, Command, ConflictReply, CursorShape, ErrorReply, JobEvent, JobKind, JobRequest,
     PanelState, Progress, Side, text::display_name,
 };
-use nfar_fs::{JobHandle, OpensAs, Watcher};
+use nfar_fs::{JobHandle, OpensAs, Renames, Watcher};
+use nfar_git::Git;
 use nfar_nvim::{Nvim, NvimConfig, StartAt, Status};
 use nfar_state::{PanelMemory, State};
 use nfar_term::Shell;
@@ -39,6 +44,8 @@ use std::time::{Duration, Instant};
 const BIG_FILE: u64 = 64 << 20;
 /// How long quitting waits for a cancelled job to tidy up after itself.
 const JOB_GRACE: Duration = Duration::from_secs(5);
+/// How many new names the question before renaming lists.
+const RENAMES_SHOWN: usize = 12;
 /// A folder one stays in this long counts as visited, even without doing anything.
 const STAY: Duration = Duration::from_secs(3);
 /// How often what is remembered goes to the disk, in case nfar is killed.
@@ -54,6 +61,8 @@ enum AppEvent {
     OpenFailed(PathBuf, String),
     /// A search has something new.
     Found,
+    /// Git has.
+    Git,
     /// Neovim or the shell has something new to show.
     Wake,
 }
@@ -92,12 +101,23 @@ enum Ask {
         path: PathBuf,
         view: bool,
     },
+    Rename {
+        dir: PathBuf,
+        renames: Renames,
+    },
+    EditNames {
+        dir: PathBuf,
+        before: Vec<OsString>,
+        after: Vec<OsString>,
+    },
+    Trust(ProjectMenu),
 }
 
 enum Overlay {
     Dialog(Box<Dialog>, Ask),
     Menu(TopMenu),
-    UserMenu(ListMenu),
+    /// With the project's folder for commands that come from one.
+    UserMenu(ListMenu, Vec<(MenuItem, Option<PathBuf>)>),
     Drives(ListMenu, Side, Vec<PathBuf>),
     Search(Box<Form>),
     Picker(Box<Picker>, find::Pick),
@@ -124,14 +144,6 @@ struct Job {
     question: Option<(Dialog, Ask)>,
 }
 
-struct Editor {
-    nvim: Nvim,
-    file: Option<PathBuf>,
-    keybar: Option<bool>,
-    /// Removed once the editor is closed.
-    _temporary: Option<tempfile::TempPath>,
-}
-
 pub struct App {
     config: Config,
     size: Size,
@@ -154,6 +166,9 @@ pub struct App {
     /// Jobs that start when the running one is done.
     queue: VecDeque<JobRequest>,
     editor: Option<Editor>,
+    /// An editor that stays open behind the panels.
+    kept: Option<Editor>,
+    git: Git,
     shell: Option<Shell>,
     /// Set while a command started from the command line is running.
     command_started: Option<Instant>,
@@ -185,6 +200,10 @@ impl App {
             let _ = tx.send(AppEvent::Changed(dir.to_owned()));
         })
         .ok();
+        let tx = events.clone();
+        let git = Git::new(move || {
+            let _ = tx.send(AppEvent::Git);
+        });
         let state = config.state_file.as_deref().map(State::load).unwrap_or_default();
         let panels = first_panels(&config, state.panels());
         let history = state.commands();
@@ -206,6 +225,8 @@ impl App {
             job: None,
             queue: VecDeque::new(),
             editor: None,
+            kept: None,
+            git,
             shell: None,
             command_started: None,
             shell_was_in: None,
@@ -324,6 +345,7 @@ impl App {
             AppEvent::Input(_) | AppEvent::Wake => {}
             AppEvent::InputClosed => self.quit = true,
             AppEvent::Found => self.refresh_picker(),
+            AppEvent::Git => self.show_marks(),
             AppEvent::Job(event) => self.job_event(event),
             AppEvent::OpenFailed(path, why) => {
                 let name = path.file_name().map(display_name).unwrap_or_default();
@@ -408,7 +430,7 @@ impl App {
                     menu.draw(area, buf);
                     cursor = None;
                 }
-                (Some(Overlay::UserMenu(menu) | Overlay::Drives(menu, ..)), _) => {
+                (Some(Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..)), _) => {
                     menu.draw(area, buf);
                     cursor = None;
                 }
@@ -475,11 +497,14 @@ impl App {
             let result = job.dialog.key(key);
             return self.job_dialog(&result);
         }
+        let command = self.config.keys.command(key).map(|(command, _)| command);
         if let Some(editor) = &mut self.editor {
+            if command == Some(Command::SwitchEditor) {
+                return self.switch_editor();
+            }
             return editor.nvim.key(key);
         }
         if self.visible == [false; 2] {
-            let command = self.config.keys.command(key).map(|(command, _)| command);
             let ctrl_o = command == Some(Command::TogglePanels);
             match &mut self.shell {
                 // At an idle prompt the F-keys are Far's; a running program gets them all.
@@ -549,7 +574,7 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.key(key)),
             Overlay::Menu(menu) => Outcome::Menu(menu.key(key)),
-            Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => Outcome::List(menu.key(key)),
+            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) => Outcome::List(menu.key(key)),
             Overlay::Search(form) => Outcome::Form(form.key(key)),
             // Handled above; it needs the rest of the app.
             Overlay::Picker(..) => Outcome::List(ListResult::Open),
@@ -564,7 +589,7 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.mouse(area, mouse)),
             Overlay::Menu(menu) => Outcome::Menu(menu.mouse(area, mouse)),
-            Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => {
+            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) => {
                 Outcome::List(menu.mouse(area, mouse))
             }
             Overlay::Search(form) => Outcome::Form(form.mouse(area, mouse)),
@@ -594,7 +619,11 @@ impl App {
                     self.go(side, drive);
                 }
             }
-            (Outcome::List(ListResult::Chosen(index)), _) => self.run_menu_item(index),
+            (Outcome::List(ListResult::Chosen(index)), Overlay::UserMenu(_, items)) => {
+                if let Some((item, root)) = items.get(index) {
+                    self.run_menu_item(item, root.as_deref());
+                }
+            }
             _ => {}
         }
     }
@@ -778,7 +807,14 @@ impl App {
             Command::SearchText => self.ask_search(),
             Command::Folders => self.show_folders(side),
             Command::Bookmark => self.toggle_bookmark(),
-            Command::Changes | Command::Diff | Command::BulkRename | Command::SwitchEditor => {}
+            Command::Changes => self.show_changes(),
+            Command::Diff => {
+                if let Some(entry) = self.panel().current().filter(|e| !e.is_dir) {
+                    self.compare(self.panel().dir.join(&entry.name));
+                }
+            }
+            Command::BulkRename => self.bulk_rename(),
+            Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
                 let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
@@ -820,7 +856,7 @@ impl App {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
                     let path = self.resolve(&name);
-                    self.open_editor(path, false);
+                    self.open_editor(path, false, StartAt::Top);
                 }
             }
             Ask::Transfer { sources, dest, shown, moving } => {
@@ -898,8 +934,21 @@ impl App {
             }
             Ask::BigFile { path, view } => {
                 if let Some((0, _)) = answer {
-                    self.open_editor(path, view);
+                    self.open_editor(path, view, StartAt::Top);
                 }
+            }
+            Ask::Rename { dir, renames } => {
+                if let Some((0, _)) = answer {
+                    self.rename_many(&dir, &renames);
+                }
+            }
+            Ask::EditNames { dir, before, after } => {
+                if let Some((0, _)) = answer {
+                    self.edit_names_again(dir, before, &after);
+                }
+            }
+            Ask::Trust(project) => {
+                self.trust_answered(project, answer.map(|(button, _)| button));
             }
         }
     }
@@ -1057,6 +1106,7 @@ impl App {
                 None => "A command is still running and will be stopped.".into(),
             });
         }
+        out.extend(self.unsaved());
         if let Some(job) = &self.job {
             let (title, _) = labels(job.kind);
             out.push(format!("{title} is at {}% and will be cancelled.", job.percent));
@@ -1169,6 +1219,7 @@ impl App {
         if moved {
             self.rewatch();
         }
+        self.look_at_git();
     }
 
     fn go(&mut self, side: Side, dir: PathBuf) {
@@ -1190,6 +1241,7 @@ impl App {
         (panel.cursor, panel.top) = (0, 0);
         panel.cursor_to(&came_from, rows);
         self.rewatch();
+        self.look_at_git();
     }
 
     fn rewatch(&mut self) {
@@ -1253,124 +1305,10 @@ impl App {
         }
     }
 
-    // ---- editor ----
-
-    fn open_current(&mut self, view: bool) {
-        if let Some(file) = self.config.choose.clone().filter(|_| !view) {
-            let picked = self.panel().targets();
-            let files = picked.iter().filter(|p| !p.is_dir()).cloned().collect::<Vec<_>>();
-            if !files.is_empty() {
-                return self.choose(&file, &files);
-            }
-        }
-        let Some(entry) = self.panel().current().cloned() else { return };
-        if entry.is_dir {
-            return self.enter();
-        }
-        let path = self.panel().dir.join(&entry.name);
-        if entry.kind == nfar_core::FileKind::Other {
-            return self.error("Cannot open", "This is a device, pipe or socket, not a file.");
-        }
-        if entry.size > BIG_FILE {
-            let lines = [
-                display_name(&entry.name),
-                format!("It is {} MB. Open it anyway?", entry.size >> 20),
-            ];
-            let dialog = Dialog::message("Big file", &lines, &["&Open", "&Cancel"], false);
-            return self.ask(dialog, Ask::BigFile { path, view });
-        }
-        self.open_editor(path, view);
-    }
-
-    fn open_editor(&mut self, path: PathBuf, view_only: bool) {
-        if let Some(file) = self.config.choose.clone().filter(|_| !view_only) {
-            return self.choose(&file, &[path]);
-        }
-        self.start_editor(path, view_only, StartAt::Top, None);
-    }
-
-    /// The shell's output in the viewer, to search it and copy from it.
-    fn shell_output(&mut self) {
-        let text = match &self.shell {
-            Some(shell) => shell.text(),
-            None => return self.info("Shell", vec!["No command has been run yet.".to_string()]),
-        };
-        // Readable by us alone: output can hold secrets.
-        let file = tempfile::Builder::new().prefix("nfar-shell-").suffix(".txt").tempfile();
-        match file.and_then(|mut f| f.write_all(text.as_bytes()).map(|()| f.into_temp_path())) {
-            Ok(temporary) => {
-                let path = temporary.to_path_buf();
-                self.start_editor(path, true, StartAt::End, Some(temporary));
-            }
-            Err(e) => self.error("Cannot save the output", e),
-        }
-    }
-
-    fn start_editor(
-        &mut self,
-        path: PathBuf,
-        view_only: bool,
-        start: StartAt,
-        temporary: Option<tempfile::TempPath>,
-    ) {
-        let far_keys = self.config.far_keys || self.config.nvim_config == NvimConfig::Bundled;
-        let (width, body) = self.body_size();
-        let tx = self.events.clone();
-        let nvim = Nvim::spawn(
-            nfar_nvim::Options {
-                program: self.config.nvim_program.clone(),
-                config: self.config.nvim_config.clone(),
-                far_keys,
-                view_only,
-                file: Some(path.clone()),
-                start,
-                compare_with: None,
-                cwd: self.panel().dir.clone(),
-                width,
-                height: if far_keys { body } else { self.size.height.max(1) },
-            },
-            move || {
-                let _ = tx.send(AppEvent::Wake);
-            },
-        );
-        match nvim {
-            Ok(nvim) => {
-                self.visit(self.active);
-                self.editor = Some(Editor {
-                    nvim,
-                    file: Some(path),
-                    keybar: far_keys.then_some(view_only),
-                    _temporary: temporary,
-                });
-            }
-            Err(e) => self.error("Cannot start Neovim", format!("{e:#}")),
-        }
-    }
-
     // ---- shell ----
 
     fn poll_children(&mut self) {
-        let status = self.editor.as_ref().map(|e| e.nvim.status());
-        if let Some(status @ (Status::Exited | Status::Failed(_))) = status {
-            let file = self.editor.take().and_then(|e| e.file);
-            self.reread(Side::Left);
-            self.reread(Side::Right);
-            if let Some(name) = file
-                .as_deref()
-                .filter(|f| f.parent() == Some(&self.panel().dir))
-                .and_then(Path::file_name)
-            {
-                let rows = self.rows(self.active);
-                self.panels[self.active.index()].cursor_to(name, rows);
-            }
-            if let Some((picker, pick)) = self.results.take() {
-                self.overlay = Some(Overlay::Picker(picker, pick));
-            }
-            if let Status::Failed(message) = status {
-                self.error("Neovim stopped", message);
-            }
-        }
-
+        self.poll_editors();
         if self.shell.as_ref().is_some_and(|s| !s.is_alive()) {
             self.shell = None;
             self.show_panels();
@@ -1518,60 +1456,6 @@ impl App {
             drives.iter().map(|d| format!("&{}", display_name(d.as_os_str()))).collect();
         self.overlay = Some(Overlay::Drives(ListMenu::new("Drive", &titles), side, drives));
     }
-
-    // ---- user menu ----
-
-    fn user_menu(&mut self) {
-        if self.config.menu.is_empty() {
-            let lines = USER_MENU_HELP.lines().map(Into::into).collect();
-            return self.info("User menu", lines);
-        }
-        let titles: Vec<String> = self.config.menu.iter().map(|m| m.title.clone()).collect();
-        self.overlay = Some(Overlay::UserMenu(ListMenu::new("User menu", &titles)));
-    }
-
-    fn run_menu_item(&mut self, index: usize) {
-        let Some(command) = self.config.menu.get(index).map(|m| m.command.clone()) else { return };
-        let panel = self.panel();
-        let files: Vec<PathBuf> =
-            panel.targets().iter().filter_map(|p| p.file_name()).map(PathBuf::from).collect();
-        let name = panel.current().map(|e| PathBuf::from(&e.name)).unwrap_or_default();
-        let other = &self.panels[self.active.other().index()].dir;
-        let files: Option<Vec<String>> = files.iter().map(|f| self.quoted(f)).collect();
-        let values = (|| {
-            Some([
-                ("{name}", self.quoted(&name)?),
-                ("{files}", files?.join(" ")),
-                ("{dir}", self.quoted(&panel.dir)?),
-                ("{other}", self.quoted(other)?),
-            ])
-        })();
-        match values {
-            Some(values) => self.run_line(&fill(&command, &values)),
-            None => self.error("Cannot run", "A file name is not valid UTF-8."),
-        }
-    }
-}
-
-/// Replace placeholders in one pass, so a file named `{dir}` stays itself.
-fn fill(template: &str, values: &[(&str, String)]) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        match values.iter().find(|(key, _)| rest.starts_with(key)) {
-            Some((key, value)) => {
-                out.push_str(value);
-                rest = &rest[key.len()..];
-            }
-            None => {
-                out.push('{');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out + rest
 }
 
 fn sources(request: &JobRequest) -> &[PathBuf] {
@@ -1686,6 +1570,8 @@ F8 to the trash, Shift+F8 delete for good
 Alt+F1 Alt+F2 change drive, left and right
 Tab other panel, Ins select, + - * select by mask
 Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
+Alt+G changed files, Alt+D compare with the last commit
+F12 back to the editor, Shift+F6 edit names as text
 Alt+F12 or Ctrl+G folders, Ctrl+D bookmark
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
@@ -1694,13 +1580,6 @@ Ctrl+B file job in the background, Shift+Enter open
 Ctrl+H hidden files, Ctrl+1..3 view, Ctrl+F3..F7 sort
 Ctrl+E Ctrl+X command history, Ctrl+Enter insert name
 In the editor: F2 save, F7 search, F10 quit";
-
-const USER_MENU_HELP: &str = "\
-The menu is empty. Add commands to config.toml:
-
-[[menu]]
-title = \"Pack selected files\"
-command = \"tar czf files.tar.gz -- {files}\"";
 
 #[cfg(test)]
 mod tests {
@@ -1723,6 +1602,6 @@ mod tests {
     #[test]
     fn placeholders_are_filled_once() {
         let values = [("{name}", "'{dir}'".to_string()), ("{dir}", "/x".to_string())];
-        assert_eq!(fill("a {name} {dir} {z} {", &values), "a '{dir}' /x {z} {");
+        assert_eq!(project::fill("a {name} {dir} {z} {", &values), "a '{dir}' /x {z} {");
     }
 }

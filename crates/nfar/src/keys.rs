@@ -8,7 +8,7 @@ type Key = (KeyModifiers, KeyCode);
 type Action = (Command, Option<Side>);
 
 /// Every name that may be bound, and what the bottom row calls it.
-const COMMANDS: [(&str, Action, &str); 42] = {
+const COMMANDS: [(&str, Action, &str); 46] = {
     use Command::*;
     const LEFT: Option<Side> = Some(Side::Left);
     const RIGHT: Option<Side> = Some(Side::Right);
@@ -54,12 +54,16 @@ const COMMANDS: [(&str, Action, &str); 42] = {
         ("find_file", (FindFile, None), "Find"),
         ("search_text", (SearchText, None), "Search"),
         ("folders", (Folders, None), "Foldrs"),
+        ("changes", (Changes, None), "Change"),
+        ("diff", (Diff, None), "Diff"),
+        ("bulk_rename", (BulkRename, None), "Names"),
+        ("switch_editor", (SwitchEditor, None), "Editor"),
         ("bookmark", (Bookmark, None), "Bookmk"),
     ]
 };
 
 /// Where a command has several keys, the one to show comes first.
-const DEFAULTS: [(&str, &str); 42] = [
+const DEFAULTS: [(&str, &str); 46] = [
     ("f1", "help"),
     ("f2", "user_menu"),
     ("f3", "view"),
@@ -104,6 +108,10 @@ const DEFAULTS: [(&str, &str); 42] = [
     ("alt-f12", "folders"),
     ("ctrl-g", "folders"),
     ("ctrl-d", "bookmark"),
+    ("alt-g", "changes"),
+    ("alt-d", "diff"),
+    ("shift-f6", "bulk_rename"),
+    ("f12", "switch_editor"),
 ];
 
 const NAMED: [(&str, KeyCode); 15] = [
@@ -308,7 +316,7 @@ mod tests {
         assert_eq!(map.command(event("alt-f2")), Some((Command::ChangeDrive, Some(Side::Right))));
         let shouted = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::CONTROL);
         assert_eq!(map.command(shouted), Some((Command::TogglePanels, None)));
-        assert_eq!(map.command(event("f12")), None);
+        assert_eq!(map.command(event("f11")), None);
         assert_eq!(map.shown((Command::GoRoot, None)), "Ctrl-\\");
         assert!(map.labels().is_none() && map.menu_shortcuts().is_empty());
     }

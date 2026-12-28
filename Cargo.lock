@@ -916,6 +916,7 @@ dependencies = [
  "nfar-core",
  "nfar-find",
  "nfar-fs",
+ "nfar-git",
  "nfar-nvim",
  "nfar-state",
  "nfar-term",

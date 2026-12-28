@@ -57,9 +57,44 @@ struct NvimSection {
 #[serde(deny_unknown_fields)]
 pub struct MenuItem {
     pub title: String,
-    /// Shell command. `{name}`, `{files}`, `{dir}` and `{other}` are replaced
-    /// with quoted paths.
+    /// Shell command. `{name}`, `{files}`, `{dir}`, `{other}` and `{root}` (the
+    /// project's folder) are replaced with quoted paths.
     pub command: String,
+}
+
+/// The commands that a project brings along, for everyone who works on it.
+pub const PROJECT_FILE: &str = ".nfar.toml";
+
+pub struct ProjectMenu {
+    pub file: PathBuf,
+    /// The folder that `file` is in.
+    pub root: PathBuf,
+    pub content: Vec<u8>,
+    pub items: Vec<MenuItem>,
+}
+
+impl ProjectMenu {
+    /// The nearest one in `dir` or above it.
+    pub fn find(dir: &Path) -> Result<Option<Self>> {
+        for root in dir.ancestors() {
+            let file = root.join(PROJECT_FILE);
+            if !file.is_file() {
+                continue;
+            }
+            let bad = || format!("in {}", file.display());
+            let content = std::fs::read(&file).with_context(bad)?;
+            let text = std::str::from_utf8(&content).with_context(bad)?;
+            let menu: ProjectFile = toml::from_str(text).with_context(bad)?;
+            return Ok(Some(ProjectMenu { root: root.into(), items: menu.menu, content, file }));
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectFile {
+    menu: Vec<MenuItem>,
 }
 
 #[derive(Debug, Clone)]

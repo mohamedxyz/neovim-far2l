@@ -3,6 +3,8 @@
 use super::*;
 use nfar_core::PickItem;
 use nfar_find::{FileHit, Finder, Found, LineHit, Search, SearchRequest};
+use nfar_git::Change;
+use nfar_nvim::QuickfixItem;
 use nfar_state::{Place, PlaceKind};
 use nfar_ui::{Field, Form, FormResult, PickResult, Picker};
 
@@ -17,6 +19,7 @@ pub(super) enum Pick {
     Files { finder: Finder, root: PathBuf, hits: Vec<FileHit> },
     Lines { search: Search, root: PathBuf, hits: Vec<LineHit> },
     Folders { side: Side, places: Vec<Place> },
+    Changes { root: PathBuf, all: Vec<Change>, shown: Vec<Change> },
 }
 
 /// What the user wants with the item under the cursor.
@@ -261,6 +264,11 @@ impl App {
             PickResult::Typed(text) => match &mut pick {
                 Pick::Files { finder, .. } => finder.query(&text),
                 Pick::Folders { .. } => self.list_folders(&mut picker, &mut pick, &text, true),
+                Pick::Changes { root, all, shown } => {
+                    let (left, items) = git::filter(root, all, &text);
+                    picker.set_items(items, true);
+                    *shown = left;
+                }
                 Pick::Lines { .. } => {}
             },
             PickResult::Deleted(index) => {
@@ -283,6 +291,22 @@ impl App {
                     self.go(side, place.path.clone());
                 }
             }
+            Pick::Changes { root, all, shown } => {
+                let Some(change) = shown.get(index) else { return };
+                let path = change.path.clone();
+                match wish {
+                    Wish::GoTo => return self.reveal(&path),
+                    Wish::Usual => self.compare(path),
+                    // There is only the old version left to see.
+                    Wish::View | Wish::Edit if change.deleted => self.compare(path),
+                    Wish::View | Wish::Edit => {
+                        self.open_editor(path, wish == Wish::View, StartAt::Top)
+                    }
+                }
+                if self.editor.is_some() {
+                    self.results = Some((picker, Pick::Changes { root, all, shown }));
+                }
+            }
             Pick::Files { root, hits, .. } => {
                 let Some(hit) = hits.get(index) else { return };
                 let path = root.join(&hit.path);
@@ -298,7 +322,8 @@ impl App {
                     return self.reveal(&path);
                 }
                 let start = StartAt::Position(hit.line, hit.column);
-                self.start_editor(path, wish == Wish::View, start, None);
+                self.open_editor(path, wish == Wish::View, start);
+                self.set_quickfix(&quickfix(&root, &hits), index);
                 // Back to the list afterwards, for the next one.
                 if self.editor.is_some() {
                     self.results = Some((picker, Pick::Lines { search, root, hits }));
@@ -319,6 +344,16 @@ impl App {
             self.visit(self.active);
         }
     }
+}
+
+fn quickfix(root: &Path, hits: &[LineHit]) -> Vec<QuickfixItem> {
+    let item = |hit: &LineHit| QuickfixItem {
+        file: root.join(&hit.path),
+        line: hit.line,
+        column: hit.column,
+        text: hit.text.clone(),
+    };
+    hits.iter().map(item).collect()
 }
 
 fn file_item(hit: &FileHit) -> PickItem {
