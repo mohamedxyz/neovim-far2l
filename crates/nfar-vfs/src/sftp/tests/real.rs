@@ -518,7 +518,7 @@ fn owned(server: &Server, name: &str, mode: u32, owner: Option<(u32, u32)>) {
 fn save(server: &Server, name: &str) -> (anyhow::Result<bool>, String, u32, u32, u32) {
     let edited = server.root.join("edited");
     fs::write(&edited, "new").unwrap();
-    let result = crate::files::store(&*server.files(), &edited, &server.path(name), None);
+    let result = crate::files::store(&*server.files(), &edited, &server.path(name), None, false);
     let meta = fs::metadata(server.local(name)).unwrap();
     let content = fs::read_to_string(server.local(name)).unwrap();
     (result, content, meta.uid(), meta.gid(), meta.mode() & 0o7777)
@@ -565,6 +565,16 @@ fn an_owner_that_cannot_be_kept_is_asked_about() {
     let error = result.unwrap_err();
     assert!(error.downcast_ref::<crate::files::NewOwner>().is_some(), "{error:#}");
     assert_eq!((content.as_str(), user, group), ("old", 0, 0));
+    assert!(alone(&server));
+
+    let edited = server.root.join("edited");
+    let agreed = crate::files::store(&*server.files(), &edited, &server.path("roots"), None, true);
+    assert!(agreed.unwrap());
+    let meta = fs::metadata(server.local("roots")).unwrap();
+    assert_eq!(
+        (meta.uid(), fs::read_to_string(server.local("roots")).unwrap()),
+        (65534, "new".into())
+    );
     assert!(alone(&server));
 }
 

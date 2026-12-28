@@ -76,13 +76,13 @@ fn saving_keeps_the_mode_and_goes_through_links() {
     fs::set_permissions(&real, fs::Permissions::from_mode(0o750)).unwrap();
     symlink("real", &link).unwrap();
     fs::write(&edited, "new").unwrap();
-    store(&Disk, &edited, &bytes(&link), None).unwrap();
+    store(&Disk, &edited, &bytes(&link), None, false).unwrap();
     assert!(link.is_symlink());
     assert_eq!(fs::read(&real).unwrap(), b"new");
     assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o7777, 0o750);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "no temporary stays");
 
-    let folder = store(&Disk, &edited, &bytes(dir.path()), None);
+    let folder = store(&Disk, &edited, &bytes(dir.path()), None, false);
     assert!(folder.is_err());
 
     let (copy, _) = fetch(&Disk, &bytes(&link), Path::new("x/my notes.md")).unwrap();
@@ -116,12 +116,12 @@ fn a_file_that_changed_since_it_was_read_is_left_alone() {
     fs::write(&far, "first").unwrap();
     fs::write(&edited, "mine").unwrap();
     let (_, seen) = fetch(&Disk, &bytes(&far), &far).unwrap();
-    assert!(store(&Disk, &edited, &bytes(&far), seen).unwrap());
+    assert!(store(&Disk, &edited, &bytes(&far), seen, false).unwrap());
 
     fs::write(&far, "theirs, and longer").unwrap();
-    assert!(!store(&Disk, &edited, &bytes(&far), seen).unwrap());
+    assert!(!store(&Disk, &edited, &bytes(&far), seen, false).unwrap());
     assert_eq!(fs::read(&far).unwrap(), b"theirs, and longer");
     fs::remove_file(&far).unwrap();
-    assert!(!store(&Disk, &edited, &bytes(&far), seen).unwrap());
+    assert!(!store(&Disk, &edited, &bytes(&far), seen, false).unwrap());
     assert!(!far.exists());
 }

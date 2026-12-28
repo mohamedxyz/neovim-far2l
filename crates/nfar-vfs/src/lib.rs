@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use tempfile::TempPath;
 
-pub use files::Stamp;
+pub use files::{NewOwner, Stamp};
 pub use place::Place;
 
 /// Whether a file with this name can be entered like a folder.
@@ -74,10 +74,17 @@ impl Vfs {
 
     /// Replace `path` with the content of a local file, all or nothing. With
     /// `seen`, from `fetch`, false says that the file has changed since and was
-    /// left alone.
-    pub fn store(&self, local: &Path, path: &Path, seen: Option<Stamp>) -> Result<bool> {
+    /// left alone. Fails with `NewOwner` if its owner would change, unless that
+    /// is agreed to.
+    pub fn store(
+        &self,
+        local: &Path,
+        path: &Path,
+        seen: Option<Stamp>,
+        new_owner: bool,
+    ) -> Result<bool> {
         let (files, inner) = self.files(path)?;
-        files::store(&*files, local, &inner, seen)
+        files::store(&*files, local, &inner, seen, new_owner)
     }
 
     pub fn make_folder(&self, path: &Path) -> Result<()> {

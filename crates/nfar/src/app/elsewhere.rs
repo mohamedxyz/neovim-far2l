@@ -2,7 +2,7 @@
 //! long as a network does, so it happens on threads that report back.
 
 use super::*;
-use nfar_vfs::{Place, Stamp, Vfs};
+use nfar_vfs::{NewOwner, Place, Stamp, Vfs};
 use tempfile::TempPath;
 
 /// How the work on such a folder ended.
@@ -25,6 +25,7 @@ pub(super) enum Report {
         path: PathBuf,
         copy: PathBuf,
         result: Result<bool>,
+        seen: Option<Stamp>,
     },
     MadeFolder {
         side: Side,
@@ -113,11 +114,17 @@ impl App {
 
     /// An edited copy goes back to where it came from, unless the file there is
     /// no longer as it was `seen`. The copy stays until it is known to have arrived.
-    pub(super) fn store(&mut self, copy: PathBuf, path: PathBuf, seen: Option<Stamp>) {
+    pub(super) fn store(
+        &mut self,
+        copy: PathBuf,
+        path: PathBuf,
+        seen: Option<Stamp>,
+        new_owner: bool,
+    ) {
         self.storing.push((path.clone(), copy.clone()));
         self.away(move |vfs| {
-            let result = vfs.store(&copy, &path, seen);
-            Report::Stored { path, copy, result }
+            let result = vfs.store(&copy, &path, seen, new_owner);
+            Report::Stored { path, copy, seen, result }
         });
     }
 
@@ -157,7 +164,7 @@ impl App {
                     Err(e) => self.error("Cannot read the file", format!("{e:#}")),
                 }
             }
-            Report::Stored { path, copy, result } => {
+            Report::Stored { path, copy, seen, result } => {
                 if let Some(at) = self.storing.iter().position(|s| s.1 == copy) {
                     self.storing.remove(at);
                 }
@@ -167,6 +174,11 @@ impl App {
                         self.reread(self.active);
                     }
                     Ok(false) => self.ask_overwrite(copy, path),
+                    Err(e) if e.is::<NewOwner>() => {
+                        if let Some(old) = e.downcast_ref() {
+                            self.ask_new_owner(copy, path, seen, old);
+                        }
+                    }
                     // The work of the user must not vanish with the copy.
                     Err(e) => {
                         let (name, copy) = (display_name(path.as_os_str()), copy.display());
@@ -195,7 +207,20 @@ impl App {
         ];
         let buttons = ["&Keep my copy", "&Overwrite"];
         let dialog = Dialog::message("Not saved", &lines, &buttons, true);
-        self.ask_when_free(dialog, Ask::Changed { path, copy });
+        let why = "changed there";
+        self.ask_when_free(dialog, Ask::Changed { path, copy, seen: None, new_owner: false, why });
+    }
+
+    fn ask_new_owner(&mut self, copy: PathBuf, path: PathBuf, seen: Option<Stamp>, old: &NewOwner) {
+        let lines = [
+            display_name(path.as_os_str()),
+            format!("It belongs to user {} and group {}.", old.owner, old.group),
+            "The machine does not let you keep that when saving.".into(),
+        ];
+        let buttons = ["&Keep my copy", "&Save as mine"];
+        let dialog = Dialog::message("Not saved", &lines, &buttons, true);
+        let why = "belongs to someone else";
+        self.ask_when_free(dialog, Ask::Changed { path, copy, seen, new_owner: true, why });
     }
 
     fn fetched(&mut self, path: PathBuf, want: Want, copy: TempPath, seen: Option<Stamp>) {

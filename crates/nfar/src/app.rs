@@ -32,7 +32,7 @@ use nfar_ui::{
     Dialog, DialogResult, Form, FormResult, InputLine, ListMenu, ListResult, MenuResult, Picker,
     ScreenView, TopMenu, draw_grid, draw_screen, keybar, panel, screen::panel_areas,
 };
-use nfar_vfs::Vfs;
+use nfar_vfs::{Stamp, Vfs};
 use ratatui::{
     DefaultTerminal,
     layout::{Position, Rect, Size},
@@ -113,6 +113,10 @@ enum Ask {
     Changed {
         path: PathBuf,
         copy: PathBuf,
+        seen: Option<Stamp>,
+        new_owner: bool,
+        /// What is said of the file if nobody answers.
+        why: &'static str,
     },
     /// With the number of steps made when it was shown.
     Undo(u64),
@@ -373,12 +377,10 @@ impl App {
         let waiting = self.waiting.drain(..).map(|(_, ask)| ask);
         let said = |ask| match ask {
             Ask::Unsent(message) => Some(message),
-            Ask::Changed { path, copy } => {
+            Ask::Changed { path, copy, why, .. } => {
                 let name = display_name(path.as_os_str());
                 let copy = copy.display();
-                Some(format!(
-                    "{name} changed there and was not saved.\nWhat you wrote is in\n{copy}"
-                ))
+                Some(format!("{name} {why} and was not saved.\nWhat you wrote is in\n{copy}"))
             }
             _ => None,
         };
@@ -1118,9 +1120,9 @@ impl App {
                     self.connect(side, target);
                 }
             }
-            Ask::Changed { path, copy } => {
+            Ask::Changed { path, copy, seen, new_owner, .. } => {
                 if let Some((1, _)) = answer {
-                    self.store(copy, path, None);
+                    self.store(copy, path, seen, new_owner);
                 } else {
                     let what = "Nothing was saved there. What you wrote is in";
                     self.info("Kept", vec![what.into(), copy.display().to_string()]);

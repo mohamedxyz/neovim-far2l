@@ -930,6 +930,8 @@ fn renames_in_bulk_and_takes_it_back() {
     app.send(":%s/^a/X/ | %s/^b/a/ | %s/^X/b/\r");
     app.until("the edit", || {
         let text = app.text();
+        // Below the title, where the name of the temporary file may also fit.
+        let text = text.split_once('\n').map_or("", |(_, rest)| rest);
         text.find("b.txt").is_some_and(|b| text.find("a.txt").is_some_and(|a| b < a))
     });
     app.send(F2);
@@ -1429,7 +1431,7 @@ fn a_file_changed_there_is_not_overwritten_unasked() {
     edit_while_it_changes_there(&mut app, "theirs, and longer", "a third text\n");
     app.send("o");
     app.until("the edit to arrive", || fs::read(&far).is_ok_and(|t| t.starts_with(b"MINE ")));
-    app.wait_gone("Saving");
+    app.wait("24 bytes in 1 file");
     app.quit();
 }
 
@@ -1695,5 +1697,51 @@ fn keys_after_choosing_a_file_wait_for_it() {
     app.send(F2);
     app.send(F10);
     app.wait("5Copy");
+    app.quit();
+}
+
+/// A file of root's on a machine where the user is somebody else. Only root can
+/// set that up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_owner_is_asked_about() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    if !root || !Path::new("/usr/bin/setpriv").exists() {
+        return;
+    }
+    let mut there = false;
+    let mut app = App::start_with(&[], |root| {
+        there = ssh_server(root);
+        if there {
+            let ssh = fs::read_to_string(root.join("ssh")).unwrap();
+            let user = "exec setpriv --reuid=65534 --regid=65534 --clear-groups ";
+            fs::write(root.join("ssh"), ssh.replace("exec ", user)).unwrap();
+            for (name, mode) in [("", 0o755), ("far", 0o777), ("far/remote.txt", 0o666)] {
+                fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+    });
+    if !there {
+        return;
+    }
+    let far = app.path("far/remote.txt");
+    app.send("\x1bs");
+    app.wait("Connect by SSH");
+    app.send("me@example\r");
+    app.wait("remote.txt");
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iMINE ");
+    app.wait("MINE far away");
+    app.send(F2);
+    app.send(F10);
+    app.wait("It belongs to user 0 and group 0");
+    assert_eq!(fs::read(&far).unwrap(), b"far away\n");
+    app.send("s");
+    app.until("the edit", || fs::read(&far).is_ok_and(|t| t == b"MINE far away\n"));
+    assert_eq!(fs::metadata(&far).unwrap().uid(), 65534);
+    app.wait("14 bytes in 1 file");
     app.quit();
 }

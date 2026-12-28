@@ -591,10 +591,16 @@ pub fn temp_beside(disk: bool, target: &[u8]) -> Vec<u8> {
 /// still as it was then; false says that it is not, and nothing has been written.
 ///
 /// A file the user may not write is refused, and one whose owner or group would
-/// change fails with `NewOwner`. The new content takes the file's name, so other
+/// change fails with `NewOwner`, unless the user has agreed to that. The new content takes the file's name, so other
 /// hard links to it keep the old content: SFTP 3 does not tell how many links a
 /// file has, and writing into it instead could leave half a file.
-pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>) -> Result<bool> {
+pub fn store(
+    files: &dyn Files,
+    local: &Path,
+    inner: &[u8],
+    seen: Option<Stamp>,
+    new_owner: bool,
+) -> Result<bool> {
     let (target, old) = behind_links(files, inner).context("cannot save")?;
     let kind = old.as_ref().map(|o| o.kind);
     if matches!(kind, Some(ItemKind::Folder | ItemKind::Other)) {
@@ -620,7 +626,7 @@ pub fn store(files: &dyn Files, local: &Path, inner: &[u8], seen: Option<Stamp>)
             }
         }
     };
-    let replaced = replace(files, &temp, &target, old.as_ref(), seen);
+    let replaced = replace(files, &temp, &target, old.as_ref(), seen, new_owner);
     if !matches!(replaced, Ok(true)) {
         let _ = files.remove(&temp, false);
     }
@@ -634,9 +640,13 @@ fn replace(
     target: &[u8],
     old: Option<&Item>,
     seen: Option<Stamp>,
+    new_owner: bool,
 ) -> Result<bool> {
     if let Some(old) = old {
-        keep_owner(files, temp, old)?;
+        match keep_owner(files, temp, old) {
+            Err(e) if new_owner && e.is::<NewOwner>() => {}
+            kept => kept?,
+        }
     }
     // The upload can take long, so look once more before replacing.
     if let Some(seen) = seen

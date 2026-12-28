@@ -4,7 +4,6 @@ use super::*;
 use nfar_fs::Renames;
 use nfar_nvim::QuickfixItem;
 use nfar_ui::Picker;
-use nfar_vfs::Stamp;
 use tempfile::TempPath;
 
 pub(super) struct Editor {
@@ -308,7 +307,7 @@ impl App {
                 (_, Purpose::Remote { copy, origin, was, seen })
                     if std::fs::read(&copy).is_ok_and(|now| now != was) =>
                 {
-                    self.store(keep(copy), origin, seen)
+                    self.store(keep(copy), origin, seen, false)
                 }
                 (Status::Failed(message), _) => self.error("Neovim stopped", message),
                 (_, Purpose::Names { dir, before, list }) => self.names_edited(dir, before, list),
