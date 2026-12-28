@@ -499,9 +499,11 @@ fn panels_and_shell_follow_each_other() {
 
 #[test]
 fn jobs_run_in_the_background_and_queue_up() {
+    // Must still be on its way when the second copy joins the queue.
+    let size = if cfg!(windows) { 1 << 30 } else { 200 << 20 };
     let mut app = App::start_with(&[], |root| {
         let big = fs::File::create(root.join("left/0.bin")).unwrap();
-        big.set_len(200 << 20).unwrap();
+        big.set_len(size).unwrap();
         fs::write(root.join("right/a.txt"), "keep me").unwrap();
     });
     app.send(DOWN);
@@ -516,7 +518,7 @@ fn jobs_run_in_the_background_and_queue_up() {
     app.send("\r");
     // Its question does not get in the way until asked for.
     app.wait("Copy has a question: Ctrl-B");
-    assert_eq!(app.path("right/0.bin").metadata().unwrap().len(), 200 << 20);
+    assert_eq!(app.path("right/0.bin").metadata().unwrap().len(), size);
     app.send("echo typing on");
     app.wait("echo typing on");
     app.send(F10);
@@ -904,7 +906,7 @@ fn the_editor_stays_open_behind_the_panels() {
     app.wait("NOTSAVED alpha");
     app.send(F2);
     let file = app.path("left/a.txt");
-    app.until("the file to be saved", || fs::read(&file).unwrap() == b"NOTSAVED alpha\n");
+    app.until("the file to be saved", || fs::read(&file).is_ok_and(|t| t == b"NOTSAVED alpha\n"));
     app.send(F10);
     app.wait("5Copy");
     app.quit();
