@@ -1591,3 +1591,23 @@ fn an_undo_that_fails_can_be_tried_again() {
     app.until("the old name", || here.exists() && !renamed.exists());
     app.quit();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_name_like_an_option_is_not_taken_for_one() {
+    let menu = "[[menu]]\ntitle = \"Copy\"\ncommand = \"cp {name} one && cat {files} > all\"\n";
+    let mut app = App::start_with(&[], |root| {
+        settings(menu)(root);
+        fs::write(root.join("left/-n"), "dashed\n").unwrap();
+    });
+    app.send(DOWN);
+    app.send(F2);
+    app.wait("Copy");
+    app.send("\r");
+    let (one, all) = (app.path("left/one"), app.path("left/all"));
+    app.until("both", || [&one, &all].iter().all(|p| fs::read(p).is_ok_and(|t| t == b"dashed\n")));
+    // The panels come back when the command is done.
+    app.wait("5Copy");
+    app.wait("║");
+    app.quit();
+}
