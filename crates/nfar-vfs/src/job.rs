@@ -71,6 +71,7 @@ fn run_on(
         written: HashMap::new(),
         listed: records::Listed::new(),
         inside: Vec::new(),
+        all_seen: false,
         top: Vec::new(),
         apart: None,
         open: Box::new(open),
@@ -231,6 +232,8 @@ struct Job {
     listed: records::Listed,
     /// The folders being worked in, on both sides, with the innermost last.
     inside: Vec<(Side, Vec<u8>)>,
+    /// All of those have been looked at since the list of them last changed.
+    all_seen: bool,
     /// The source being transferred.
     top: Vec<u8>,
     /// A target folder shown not to be inside `top`, which goes for all below.
@@ -456,6 +459,23 @@ impl Job {
         Ok(())
     }
 
+    /// Before a removal on another machine, make sure of the folders above it
+    /// as well as the innermost: a link in place of any of them would lead the
+    /// removal elsewhere. Once for the removals from a folder, which costs
+    /// little, and `anew` for the removal of a folder.
+    fn look_above(&mut self, anew: bool) -> io::Result<()> {
+        if anew || !self.all_seen {
+            for (side, folder) in &self.inside {
+                // Those on this disk are all looked at every time anyway.
+                if !side.disk() {
+                    still_folder(side, folder)?;
+                }
+            }
+            self.all_seen = true;
+        }
+        Ok(())
+    }
+
     /// Run `op` on `path` until it works or the user gives up on it.
     fn attempt<T>(
         &mut self,
@@ -605,6 +625,7 @@ impl Job {
             };
             // What was listed is only its content if it is still a folder.
             self.inside.push((side.clone(), path.to_vec()));
+            self.all_seen = false;
             let listed = self.attempt(side, path, || still_folder(side, path))?.is_some();
             empty = all && listed;
             if listed {
@@ -613,12 +634,14 @@ impl Job {
                 }
             }
             self.inside.pop();
+            self.all_seen = false;
         }
         let mut removed = false;
         if empty {
             removed = loop {
                 self.check()?;
-                match self.still_inside().and_then(|()| side.files.remove(path, folder)) {
+                let seen = self.look_above(folder).and_then(|()| self.still_inside());
+                match seen.and_then(|()| side.files.remove(path, folder)) {
                     Ok(()) => break true,
                     Err(e) => {
                         if !self.error_at(side.shown(path), e)? {

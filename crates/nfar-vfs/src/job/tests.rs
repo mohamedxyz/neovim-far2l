@@ -28,6 +28,9 @@ struct State {
     edits: Vec<(Vec<u8>, Vec<u8>)>,
     /// Folders that become links to another just after this operation on them.
     swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
+    /// The same, for a folder above the one listed: what is listed, after how
+    /// many times, and the folder that becomes a link to another.
+    swaps_above: Vec<(Vec<u8>, u32, Vec<u8>, Vec<u8>)>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
     /// How many times a folder has been listed.
@@ -162,6 +165,16 @@ impl Files for Memory {
         let claimed = state.claims.iter().filter(|c| c.0 == dir).map(|c| c.1.clone());
         let found = real.chain(claimed).collect();
         Self::swap(&mut state, "list", dir);
+        if let Some(at) = state.swaps_above.iter().position(|s| s.0 == dir) {
+            if state.swaps_above[at].1 > 0 {
+                state.swaps_above[at].1 -= 1;
+            } else {
+                let (_, _, path, target) = state.swaps_above.remove(at);
+                let below = [&path[..], b"/"].concat();
+                state.nodes.retain(|p, _| !p.starts_with(&below));
+                state.nodes.insert(path, Node::Link(target));
+            }
+        }
         Ok(found)
     }
 
@@ -1268,5 +1281,29 @@ fn writing_over_many_files_without_latin_names_lists_their_folder_little() {
         assert_eq!(world.machine.data(&name(999)), b"new");
         let listed = world.machine.0.lock().unwrap().listed;
         assert!(listed <= 5, "{new_every}: {listed} listings");
+    }
+}
+
+#[test]
+fn a_swap_higher_up_is_seen_before_anything_below_is_deleted() {
+    let nodes = [
+        ("/junk", Node::Folder),
+        ("/junk/a", Node::Folder),
+        ("/junk/a/sub", Node::Folder),
+        ("/junk/a/sub/f", file("j")),
+        ("/keep", Node::Folder),
+        ("/keep/sub", Node::Folder),
+        ("/keep/sub/f", file("precious")),
+    ];
+    let wipe = JobRequest::Wipe { paths: vec!["ssh://h/junk".into()] };
+    // The listings before the one that the job goes by: one to count, and for
+    // a move one to see that the target is elsewhere.
+    for (request, before) in [(wipe, 1), (moving("ssh://h/junk", "ssh://o/"), 2)] {
+        let world = World::new(&nodes);
+        let swap = (b"/junk/a/sub".to_vec(), before, b"/junk/a".to_vec(), b"/keep".to_vec());
+        world.machine.0.lock().unwrap().swaps_above.push(swap);
+        let report = world.run(request, &[], &[]);
+        assert_eq!(report.errors.first().map(String::as_str), Some(SWAPPED), "{report:?}");
+        assert_eq!(world.machine.data("/keep/sub/f"), b"precious");
     }
 }

@@ -338,9 +338,9 @@ impl Job {
         loop {
             self.check()?;
             // A step that failed may have left its folders there.
-            self.inside.truncate(within);
+            self.leave(within);
             let step = self.step(ends, source, target, &mut renamed, depth);
-            self.inside.truncate(within);
+            self.leave(within);
             match step {
                 Ok(Some(complete)) => return Ok(complete),
                 Ok(None) => {}
@@ -351,6 +351,14 @@ impl Job {
                     }
                 }
             }
+        }
+    }
+
+    /// Forget the folders below the first `depth` being worked in.
+    fn leave(&mut self, depth: usize) {
+        if self.inside.len() > depth {
+            self.inside.truncate(depth);
+            self.all_seen = false;
         }
     }
 
@@ -504,6 +512,7 @@ impl Job {
             self.inside.push((from.clone(), source.to_vec()));
         }
         self.inside.push((to.clone(), target.to_vec()));
+        self.all_seen = false;
         for name in names {
             if !may_create(to, &name) {
                 let why = format!("refusing the name \"{}\"", printable(&name));
@@ -520,8 +529,18 @@ impl Job {
             apply_dir_meta(target, Self::mode_for(ends, item), item);
         }
         if mv && complete {
-            still_folder(from, source).map_err(|e| fail(from, source, e))?;
-            complete = self.attempt(from, source, || from.files.remove(source, true))?.is_some();
+            complete = loop {
+                self.check()?;
+                let seen = self.look_above(true).and_then(|()| still_folder(from, source));
+                match seen.and_then(|()| from.files.remove(source, true)) {
+                    Ok(()) => break true,
+                    Err(e) => {
+                        if !self.error_at(from.shown(source), e)? {
+                            break false;
+                        }
+                    }
+                }
+            };
         }
         Ok(Some(complete))
     }
@@ -672,6 +691,7 @@ impl Job {
         if fresh {
             self.unchanged(ends, source, target, item)?;
         }
+        self.look_above(false)?;
         all_folders(&self.inside)?;
         from.files.remove(source, false)
     }
