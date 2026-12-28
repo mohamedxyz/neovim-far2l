@@ -136,31 +136,20 @@ Rules that keep parallel work clean:
 
 The bar: two weeks of real work without opening another file manager.
 
-**Get around fast (v0.2)**
+**Built:** getting around fast (v0.2), a developer's tool (v0.3) and the gaps (v0.4).
+The README describes them all. The first two had goals:
 
-- Jump to any file by typing a few letters, respecting `.gitignore`
-- Search inside files with `Alt+F7`; `Enter` opens Neovim at that line
-- Folder history, bookmarks and frequent folders
-- Restore folders, sorting and command history at start
-- `cd` the user's own shell to the current folder on quitting
+- Any file in a 100,000-file repository in under 2 seconds. CI checks this at every
+  change: reading the tree and finding a file takes about 0.1 s on one Linux machine.
+- Edit, test, diff and commit without leaving nfar. All of it works; whether it holds
+  up for two weeks of real work is for people to find out.
 
-Done when any file in a 100,000-file repository takes under 2 seconds to reach.
+**Easy to trust (v1.0)**
 
-**A developer's tool (v0.3)**
-
-- Git in the panels: branch, changed files, a view of only those, diffs in Neovim
-- One Neovim that stays open: several files, instant `F4`, a key to flip back
-- Search results as a quickfix list
-- Bulk rename by editing the names in Neovim, with a preview
-- A project's own `F2` menu, trusted only after asking
-
-Done when edit, test, diff and commit all happen without leaving nfar.
-
-**The gaps (v0.4):** quick view, browsing in zip and tar, folders over SSH, undo for
-renames and moves.
-
-**Easy to trust (v1.0):** package managers, testing on real desktops, stable
-settings, speed checks in CI.
+- Done: install script, files for Homebrew, Scoop and the AUR, speed checks in CI
+- To do: use on real desktops: trash, default apps, Windows Terminal, OneDrive
+- To do: put it into the package managers, once there is a release
+- From 1.0 on, settings and command names keep working, or are announced when they go
 
 Not planned: a plugin system of our own, AI chat, our own editor. The window mode with
 the VGA font waits until after 1.0.

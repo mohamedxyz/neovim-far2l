@@ -908,7 +908,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nfar"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "unicode-segmentation",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-find"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "grep-matcher",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-fs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-git"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "nfar-core",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-nvim"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-preview"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "nfar-core",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-state"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "nfar-core",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-term"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-ui"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "libc",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "nfar-vfs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "nfar-core",
