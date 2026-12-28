@@ -706,7 +706,11 @@ fn one_folder_under_two_names_loses_nothing() {
         assert_eq!(world.machine.data("/f"), b"precious");
     }
 
-    // The disk, and the same folder reached as a machine.
+    // The disk, and the same folder reached as a machine. No machine has paths
+    // like those of Windows.
+    if cfg!(windows) {
+        return;
+    }
     fs::write(world.path("local"), "data").unwrap();
     let dest = format!("ssh://d{}", world.disk.path().display());
     for request in [moving(world.path("local"), &dest), copy(world.path("local"), &dest)] {
@@ -823,24 +827,29 @@ const TWICE: &str = "two of the sources have this name; rename or skip one";
 fn names_that_a_target_takes_for_one_are_not_written_over_each_other() {
     for (first, second) in [("Report", "report"), ("caf\u{e9}", "cafe\u{301}")] {
         for inside in [false, true] {
-            let world = World::new(&[]);
-            // The two are either files, or folders with a file of one name.
+            // The two are either files, or folders with a file of one name. Not on
+            // the disk, which may take them for one itself.
+            let world = World::new(&[("/d", Node::Folder)]);
             let at = |name: &str| if inside { format!("d/{name}/x") } else { format!("d/{name}") };
-            for (path, text) in [(at("0"), "zero"), (at(second), "2nd"), (at(first), "1st")] {
-                let path = world.path(&path);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, text).unwrap();
+            for (name, text) in [("0", "zero"), (second, "2nd"), (first, "1st")] {
+                let nodes = &mut world.machine.0.lock().unwrap().nodes;
+                if inside {
+                    nodes.insert(format!("/d/{name}").into(), Node::Folder);
+                }
+                nodes.insert(format!("/{}", at(name)).into(), file(text));
             }
             let there = format!("ssh://o/{}", at("0").trim_end_matches('x').trim_end_matches('0'));
-            world.run(copy(world.path(&at("0")), there), &[], &[]);
+            world.run(copy(format!("ssh://h/{}", at("0")), there), &[], &[]);
             let report = world.run(
-                moving(world.path("d"), "ssh://f/"),
+                moving("ssh://h/d", "ssh://f/"),
                 &[ConflictReply::OverwriteAll, ConflictReply::Overwrite],
                 &[],
             );
             assert_eq!(report.errors, [TWICE], "{first} {inside}: {report:?}");
-            let kept: Vec<String> = everything(&world.path("d"));
-            assert_eq!(kept.iter().filter(|k| k.contains('=')).count(), 1, "{kept:?}");
+            let kept = world.machine.paths();
+            let files = [at("0"), at(first), at(second)];
+            let left = files.iter().filter(|&f| kept.contains(&format!("/{f}")));
+            assert_eq!(left.count(), 1, "{kept:?}");
             let far = world.other.paths();
             let written =
                 far.iter().filter(|p| p.ends_with(&at(first)) || p.ends_with(&at(second)));
@@ -853,14 +862,17 @@ fn names_that_a_target_takes_for_one_are_not_written_over_each_other() {
 fn names_that_differ_to_the_target_are_two_files() {
     let world = World::new(&[]);
     for name in ["Report", "report", "\u{e9}", "\u{fc}"] {
-        fs::create_dir_all(world.path("d").join(name)).unwrap();
-        fs::write(world.path("d").join(name).join("x"), name).unwrap();
         let far = format!("/d/{name}");
+        // Not from the disk, which may take two of them for one itself.
+        world.other.0.lock().unwrap().nodes.insert(far.clone().into(), Node::Folder);
+        world.other.0.lock().unwrap().nodes.insert(format!("{far}/x").into(), file(name));
         world.machine.0.lock().unwrap().nodes.insert(far.clone().into(), Node::Folder);
         world.machine.0.lock().unwrap().nodes.insert(format!("{far}/x").into(), file("old"));
     }
-    world.machine.0.lock().unwrap().nodes.insert(b"/d".to_vec(), Node::Folder);
-    let report = world.run(copy(world.path("d"), "ssh://h/"), &[ConflictReply::OverwriteAll], &[]);
+    for side in [&world.machine, &world.other] {
+        side.0.lock().unwrap().nodes.insert(b"/d".to_vec(), Node::Folder);
+    }
+    let report = world.run(copy("ssh://o/d", "ssh://h/"), &[ConflictReply::OverwriteAll], &[]);
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(world.machine.data("/d/report/x"), b"report");
     assert_eq!(world.machine.data("/d/\u{fc}/x"), "\u{fc}".as_bytes());

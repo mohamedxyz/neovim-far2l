@@ -749,6 +749,8 @@ fn archives_made_by_real_tools() {
     sparse.set_len(1 << 20).unwrap();
     std::os::unix::fs::FileExt::write_all_at(&sparse, b"tail", (1 << 20) - 4).unwrap();
 
+    let version = Command::new("tar").arg("--version").output();
+    let gnu = version.is_ok_and(|v| v.stdout.starts_with(b"tar (GNU"));
     let check = |archive: &str| {
         let files = Archives::default().open(&folder.path(archive)).unwrap();
         assert_eq!(text(&*files, "sub/file.txt"), "content\n".repeat(1000), "{archive}");
@@ -756,7 +758,10 @@ fn archives_made_by_real_tools() {
         assert_eq!(text(&*files, "naïve-é"), "n", "{archive}");
         assert_eq!(text(&*files, "sub/hard"), "n", "{archive}");
         assert_eq!(text(&*files, &long), "long", "{archive}");
-        let whole = content(&*files, "sparse").unwrap();
+        // Other programs write them in a form that is not read, but says so.
+        let Ok(whole) = content(&*files, "sparse") else {
+            return assert!(!gnu, "{archive}");
+        };
         assert!(whole.len() == 1 << 20 && whole.ends_with(b"tail") && whole[0] == 0, "{archive}");
     };
     if tool(&src, "zip", &["-qry", "../a.zip", "."]) {
@@ -770,7 +775,9 @@ fn archives_made_by_real_tools() {
     for (flag, name) in
         [("-cf", "t.tar"), ("-czf", "t.tar.gz"), ("-cjf", "t.tar.bz2"), ("-cJf", "t.tar.xz")]
     {
-        if tool(&src, "tar", &["--sparse", flag, &format!("../{name}"), "."]) {
+        let archive = format!("../{name}");
+        let all = ["--sparse", flag, &archive, "."];
+        if tool(&src, "tar", if gnu { &all } else { &all[1..] }) {
             check(name);
         }
     }

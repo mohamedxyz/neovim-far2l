@@ -81,19 +81,21 @@ impl App {
             ];
             return self.info("Undo", lines.map(String::from).to_vec());
         };
-        let line =
-            |from: &OsStr, to: &OsStr| format!("{}  →  {}", display_name(from), display_name(to));
+        // One below the other, since long paths are shortened to fit.
+        let lines = |from: &OsStr, to: &OsStr| {
+            vec![display_name(from), "goes back to".into(), display_name(to)]
+        };
         let (count, first) = match step {
             Step::Moved(moves) => {
                 let first =
-                    moves.first().map(|(from, to, _)| line(to.as_os_str(), from.as_os_str()));
+                    moves.first().map(|(from, to, _)| lines(to.as_os_str(), from.as_os_str()));
                 (moves.len(), first)
             }
             Step::Renamed(_, renames) => {
-                (renames.len(), renames.first().map(|(old, new, _)| line(new, old)))
+                (renames.len(), renames.first().map(|(old, new, _)| lines(new, old)))
             }
         };
-        let mut lines: Vec<String> = first.into_iter().collect();
+        let mut lines = first.unwrap_or_default();
         if count > 1 {
             lines.push(format!("and {} more", count - 1));
         }
