@@ -440,19 +440,30 @@ fn the_note_gives_way_to_the_totals() {
         text_of(&buf).remove(11)
     };
     let plain: Vec<String> = (20..90).map(|w| bottom(&p, w)).collect();
-    p.note = "a-long-branch-name +12 *".into();
     let totals = " 291 769 bytes in 49 files ";
+    p.note = "a-long-branch-name +12 *".into();
+    let (name, counts) = ("a-long-branch-name", " +12 *");
     for (w, plain) in (20..90).zip(plain) {
         let row = bottom(&p, w);
-        let needed = totals.len() + p.note.len() + 4;
-        if usize::from(w) >= needed {
-            let lead = if usize::from(w) > needed { "╚═ " } else { "╚ " };
+        // The corners and the two spaces around the note.
+        let room = usize::from(w).saturating_sub(totals.len() + 4);
+        if room >= p.note.len() {
+            let lead = if room > p.note.len() { "╚═ " } else { "╚ " };
             assert!(row.starts_with(&format!("{lead}{} ", p.note)), "{row}");
-            assert!(row.contains(totals), "{row}");
+        } else if room >= 6 + 1 + counts.len() {
+            let kept = &name[..room - 1 - counts.len()];
+            assert!(row.starts_with(&format!("╚ {kept}…{counts} ")), "{row}");
         } else {
             assert_eq!(row, plain, "{w}");
+            continue;
         }
+        assert!(row.contains(totals), "{row}");
     }
+    // At 80 columns a panel still shows which branch this is.
+    p.note = "feature/quick-view *".into();
+    assert!(bottom(&p, 40).starts_with("╚ featur… * "), "{}", bottom(&p, 40));
+    p.note = "ветка-разработки".into();
+    assert!(bottom(&p, 40).starts_with("╚ ветка-ра… "), "{}", bottom(&p, 40));
 }
 
 #[test]
