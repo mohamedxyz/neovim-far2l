@@ -1211,11 +1211,16 @@ fn undo_takes_back_only_what_it_showed() {
     app.wait_gone("has a question");
     app.wait_gone("% ");
 
-    // It showed the first move, so it must not take back the second unasked.
-    app.send("\r");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(b.exists() && a.exists(), "{}", app.text());
-    app.wait("Undo");
+    // Unless the job was quicker than the key, it showed the first move, and
+    // must not take back the second unasked.
+    let text = app.text();
+    let shown = text.lines().find(|l| l.contains('→')).unwrap();
+    if !shown.contains("b.txt") {
+        app.send("\r");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(b.exists() && a.exists(), "{}", app.text());
+        app.wait("Undo");
+    }
     app.send("\r");
     app.until("the second move to be taken back", || !b.exists());
     assert!(a.exists());
@@ -1455,7 +1460,9 @@ fn quit_while_saving(meanwhile: Option<&str>) {
     let copy = PathBuf::from(copy.unwrap());
     assert_eq!(fs::read(&copy).unwrap(), b"MINE far away\n");
     if meanwhile.is_none() {
-        server(&app, "-KILL");
+        // Unless nfar has done so on its way out.
+        let id = fs::read_to_string(app.path("server")).unwrap();
+        let _ = std::process::Command::new("kill").args(["-KILL", id.trim()]).output();
     }
     fs::remove_file(copy).unwrap();
 }
