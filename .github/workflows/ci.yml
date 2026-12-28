@@ -28,3 +28,12 @@ jobs:
         if: always()
       - run: cargo test --workspace --locked --no-fail-fast
         if: always()
+      - name: Test the speed
+        run: cargo test --release --locked -p nfar --test speed -- --ignored --nocapture --test-threads 1
+        if: always()
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Try the installer and the package files
+        run: scripts/test-install.sh
