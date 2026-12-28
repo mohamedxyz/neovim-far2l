@@ -184,9 +184,9 @@ pub struct App {
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
-    /// Files on their way here, and back.
+    /// Files on their way here, and those on their way back.
     fetching: usize,
-    storing: usize,
+    storing: Vec<PathBuf>,
     /// Copies that other programs were given.
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
@@ -255,7 +255,7 @@ impl App {
             vfs: Vfs::default(),
             awaited: [None, None],
             fetching: 0,
-            storing: 0,
+            storing: Vec::new(),
             lent: Vec::new(),
             steps: Vec::new(),
             stepped: 0,
@@ -408,7 +408,7 @@ impl App {
         if self.fetching > 0 || self.awaited.iter().any(Option::is_some) {
             clock = format!("Reading… {clock}");
         }
-        if self.storing > 0 {
+        if !self.storing.is_empty() {
             clock = format!("Saving… {clock}");
         }
         let Some(job) = self.job.as_ref().filter(|j| j.background) else { return clock };
@@ -1210,7 +1210,7 @@ impl App {
             });
         }
         out.extend(self.unsaved());
-        if self.storing > 0 {
+        if !self.storing.is_empty() {
             out.push("A file is still being saved on another machine.".into());
         }
         if let Some(job) = &self.job {

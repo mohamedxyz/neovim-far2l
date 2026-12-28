@@ -65,6 +65,11 @@ impl App {
         }
         let path = self.panel().dir.join(&entry.name);
         if self.is_elsewhere(self.active) {
+            // What is there now is the old text, which would be saved over the new.
+            if !view && self.storing.contains(&path) {
+                let why = "This file is still being saved. Try again when that is done.";
+                return self.error("Cannot edit yet", why);
+            }
             let want = if view { elsewhere::Want::View } else { elsewhere::Want::Edit };
             return self.fetch(path, want);
         }

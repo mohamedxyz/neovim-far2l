@@ -1103,7 +1103,10 @@ fn ssh_server(root: &Path) -> bool {
     fs::create_dir(&far).unwrap();
     fs::write(far.join("remote.txt"), "far away\n").unwrap();
     let ssh = root.join("ssh");
-    let script = format!("#!/bin/sh\ncd '{}' && exec {server}\n", far.display());
+    // `exec` keeps the process id, so that a test can hold the server up.
+    let id = root.join("server").display().to_string();
+    let far = far.display();
+    let script = format!("#!/bin/sh\necho $$ > '{id}'\ncd '{far}' && exec {server}\n");
     fs::write(&ssh, script).unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
     true
@@ -1236,5 +1239,57 @@ fn a_late_error_leaves_the_job_waiting() {
     let copy = app.path("right/a.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
     app.wait_job();
+    app.quit();
+}
+
+/// Send a signal to the far end: `-STOP` holds its answers back, `-CONT` lets them go.
+#[cfg(unix)]
+fn server(app: &App, signal: &str) {
+    let id = fs::read_to_string(app.path("server")).unwrap();
+    let sent = std::process::Command::new("kill").args([signal, id.trim()]).status();
+    assert!(sent.unwrap().success());
+}
+
+/// Connected to a machine with `far/remote.txt` and the folder `far/sub`.
+#[cfg(unix)]
+fn on_another_machine() -> Option<App> {
+    let mut there = false;
+    let mut app = App::start_with(&[], |root| {
+        there = ssh_server(root);
+        if there {
+            fs::create_dir(root.join("far/sub")).unwrap();
+            fs::write(root.join("far/sub/inner.txt"), "inside\n").unwrap();
+        }
+    });
+    if !there {
+        return None;
+    }
+    app.send("\x1bs");
+    app.wait("Connect by SSH");
+    app.send("me@example\r");
+    app.wait("remote.txt");
+    Some(app)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_still_being_saved_is_not_opened_for_editing() {
+    let Some(mut app) = on_another_machine() else { return };
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait("far away");
+    app.send("iNOT ");
+    app.wait("NOT far away");
+    app.send("\x1b:w\r");
+    server(&app, "-STOP");
+    app.send(F10);
+    app.wait("Saving");
+    // The old content is all there is to read until the new one has arrived.
+    app.send(F4);
+    app.wait("still being saved");
+    app.send("\r");
+    server(&app, "-CONT");
+    app.wait_gone("Saving");
+    assert_eq!(fs::read(app.path("far/remote.txt")).unwrap(), b"NOT far away\n");
     app.quit();
 }
