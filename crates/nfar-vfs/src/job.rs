@@ -72,6 +72,7 @@ fn run_on(
         ignore_errors: false,
         skipped: 0,
         written: HashMap::new(),
+        listed: records::Listed::new(),
         inside: Vec::new(),
         top: Vec::new(),
         apart: None,
@@ -229,6 +230,8 @@ struct Job {
     skipped: u64,
     /// What this job wrote on the target's side, by `loose` spelling.
     written: HashMap<String, Vec<Vec<u8>>>,
+    /// What was found in folders there, to tell such spellings apart.
+    listed: records::Listed,
     /// The folders being worked in, on both sides, with the innermost last.
     inside: Vec<(Side, Vec<u8>)>,
     /// The source being transferred.

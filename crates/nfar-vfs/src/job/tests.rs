@@ -30,6 +30,8 @@ struct State {
     swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
+    /// How many times a folder has been listed.
+    listed: u32,
     /// Folders in which a marker is refused, as often as said.
     denied: Vec<(Vec<u8>, u32)>,
 }
@@ -147,6 +149,7 @@ fn child<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
 impl Files for Memory {
     fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
         let mut state = self.0.lock().unwrap();
+        state.listed += 1;
         Self::trip(&mut state, "list", dir)?;
         // Opening a folder follows a link in its place.
         let dir = match state.nodes.get(&through_links(&state, dir)) {
@@ -1218,4 +1221,28 @@ fn a_link_does_not_replace_what_it_leads_to() {
     world.machine.0.lock().unwrap().nodes.insert(b"/other".to_vec(), file("o"));
     let report = world.run(copy("ssh://h/l", "ssh://h/other"), &[ConflictReply::Overwrite], &[]);
     assert!(report.errors.is_empty(), "{report:?}");
+}
+
+#[test]
+fn writing_over_many_files_without_latin_names_lists_their_folder_little() {
+    // All of them look alike without what is not ASCII, and some are new.
+    for new_every in [0_u32, 2] {
+        let name = |i: u32| {
+            let digit = |k: u32| char::from_u32(0x4e00 + (i >> (4 * k) & 15)).unwrap();
+            format!("/d/{}{}{}.jpg", digit(0), digit(1), digit(2))
+        };
+        let world = World::new(&[("/d", Node::Folder)]);
+        world.other.0.lock().unwrap().nodes.insert(b"/d".to_vec(), Node::Folder);
+        for i in 0..1000 {
+            world.other.0.lock().unwrap().nodes.insert(name(i).into(), file("new"));
+            if new_every == 0 || i % new_every != 0 {
+                world.machine.0.lock().unwrap().nodes.insert(name(i).into(), file("old"));
+            }
+        }
+        let report = world.run(copy("ssh://o/d", "ssh://h/"), &[ConflictReply::OverwriteAll], &[]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(world.machine.data(&name(999)), b"new");
+        let listed = world.machine.0.lock().unwrap().listed;
+        assert!(listed <= 5, "{new_every}: {listed} listings");
+    }
 }

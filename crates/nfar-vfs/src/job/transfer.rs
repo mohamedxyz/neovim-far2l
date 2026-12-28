@@ -494,7 +494,7 @@ impl Job {
             self.scan(from, source, &mut inside, depth)?;
             match from.files.rename(source, target, false) {
                 Ok(()) => {
-                    self.record(target);
+                    self.record(to, target, false);
                     self.progress.files_done += inside.0;
                     self.progress.bytes_done = self.progress.bytes_done.saturating_add(inside.1);
                     return Ok(Some(true));
@@ -511,7 +511,7 @@ impl Job {
         if absent {
             self.still_inside().map_err(|e| fail(to, target, e))?;
             match to.files.make_dir(target) {
-                Ok(()) => self.record(target),
+                Ok(()) => self.record(to, target, !mv),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
                 Err(e) => return Err(fail(to, target, e)),
             }
@@ -627,7 +627,7 @@ impl Job {
         if mv && one_machine(from, to) {
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
-                    self.record(target);
+                    self.record(to, target, false);
                     self.progress.files_done += 1;
                     if item.kind == ItemKind::File {
                         self.progress.bytes_done =
@@ -663,7 +663,7 @@ impl Job {
             }
             Err(e) => return Err(fail(to, target, e)),
         }
-        self.record(target);
+        self.record(to, target, !mv && !overwrite);
         self.progress.files_done += 1;
         self.tick();
         if !mv {
