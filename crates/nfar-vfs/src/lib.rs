@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use tempfile::TempPath;
 
+pub use files::Stamp;
 pub use place::Place;
 
 /// Whether a file with this name can be entered like a folder.
@@ -66,15 +67,17 @@ impl Vfs {
     }
 
     /// A copy on the local disk, with the same ending so that programs know what it is.
-    pub fn fetch(&self, path: &Path) -> Result<TempPath> {
+    pub fn fetch(&self, path: &Path) -> Result<(TempPath, Option<Stamp>)> {
         let (files, inner) = self.files(path)?;
         files::fetch(&*files, &inner, path)
     }
 
-    /// Replace `path` with the content of a local file, all or nothing.
-    pub fn store(&self, local: &Path, path: &Path) -> Result<()> {
+    /// Replace `path` with the content of a local file, all or nothing. With
+    /// `seen`, from `fetch`, false says that the file has changed since and was
+    /// left alone.
+    pub fn store(&self, local: &Path, path: &Path, seen: Option<Stamp>) -> Result<bool> {
         let (files, inner) = self.files(path)?;
-        files::store(&*files, local, &inner)
+        files::store(&*files, local, &inner, seen)
     }
 
     pub fn make_folder(&self, path: &Path) -> Result<()> {

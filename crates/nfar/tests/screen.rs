@@ -1377,3 +1377,41 @@ fn root_on_another_machine_is_its_own() {
     });
     app.quit();
 }
+
+/// Edit `far/remote.txt` while someone else writes to it, then close the editor.
+#[cfg(unix)]
+fn edit_while_it_changes_there(app: &mut App, was: &str, theirs: &str) {
+    app.send("\x1b[F");
+    app.send(F4);
+    app.wait(was);
+    app.send("iMINE ");
+    app.wait(&format!("MINE {was}"));
+    fs::write(app.path("far/remote.txt"), theirs).unwrap();
+    app.send(F2);
+    app.send(F10);
+    app.wait("changed on the other machine");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_changed_there_is_not_overwritten_unasked() {
+    let Some(mut app) = on_another_machine() else { return };
+    edit_while_it_changes_there(&mut app, "far away", "theirs, and longer\n");
+    // Enter keeps both.
+    app.send("\r");
+    app.wait("What you wrote is in");
+    let far = app.path("far/remote.txt");
+    assert_eq!(fs::read(&far).unwrap(), b"theirs, and longer\n");
+    let text = app.text();
+    let copy = text.split_whitespace().find(|w| w.starts_with('/') && w.ends_with(".txt")).unwrap();
+    assert_eq!(fs::read(copy).unwrap(), b"MINE far away\n");
+    fs::remove_file(copy).unwrap();
+    app.send("\r");
+    app.wait_gone("What you wrote is in");
+
+    edit_while_it_changes_there(&mut app, "theirs, and longer", "a third text\n");
+    app.send("o");
+    app.until("the edit to arrive", || fs::read(&far).is_ok_and(|t| t.starts_with(b"MINE ")));
+    app.wait_gone("Saving");
+    app.quit();
+}

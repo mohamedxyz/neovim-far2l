@@ -3,6 +3,7 @@
 use super::*;
 use nfar_fs::Renames;
 use nfar_nvim::QuickfixItem;
+use nfar_vfs::Stamp;
 use tempfile::TempPath;
 
 pub(super) struct Editor {
@@ -27,6 +28,8 @@ pub(super) enum Purpose {
         copy: TempPath,
         origin: PathBuf,
         was: Vec<u8>,
+        /// The original, as it was when the copy was made.
+        seen: Option<Stamp>,
     },
     Compare {
         _older: TempPath,
@@ -129,13 +132,13 @@ impl App {
         self.start_editor(path, how);
     }
 
-    pub(super) fn edit_copy(&mut self, copy: TempPath, origin: PathBuf) {
+    pub(super) fn edit_copy(&mut self, copy: TempPath, origin: PathBuf, seen: Option<Stamp>) {
         let was = match std::fs::read(&copy) {
             Ok(was) => was,
             Err(e) => return self.error("Cannot read the copy", e),
         };
         let path = copy.to_path_buf();
-        let purpose = Purpose::Remote { copy, origin, was };
+        let purpose = Purpose::Remote { copy, origin, was, seen };
         let how = Opening { view_only: false, start: StartAt::Top, compare_with: None, purpose };
         self.start_editor(path, how);
     }
@@ -270,10 +273,10 @@ impl App {
             self.back_from_editor(editor.file.as_deref());
             match (status, editor.purpose) {
                 // Also after a crash: what was saved until then counts.
-                (_, Purpose::Remote { copy, origin, was })
+                (_, Purpose::Remote { copy, origin, was, seen })
                     if std::fs::read(&copy).is_ok_and(|now| now != was) =>
                 {
-                    self.store(copy, origin)
+                    self.store(keep(copy), origin, seen)
                 }
                 (Status::Failed(message), _) => self.error("Neovim stopped", message),
                 (_, Purpose::Names { dir, before, list }) => self.names_edited(dir, before, list),
@@ -410,6 +413,16 @@ impl App {
         }
         result.is_ok()
     }
+}
+
+/// Stop the file from being removed, and say where it is.
+fn keep(copy: TempPath) -> PathBuf {
+    copy.keep().unwrap_or_else(|e| {
+        // Could not be marked to stay: never drop it, which would remove it.
+        let path = e.path.to_path_buf();
+        std::mem::forget(e.path);
+        path
+    })
 }
 
 fn ended(editor: &Editor) -> Option<Status> {

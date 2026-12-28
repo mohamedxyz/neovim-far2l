@@ -103,6 +103,11 @@ enum Ask {
     Group {
         select: bool,
     },
+    /// A remote file that is not as it was, and the edited `copy` of it.
+    Changed {
+        path: PathBuf,
+        copy: PathBuf,
+    },
     /// With the number of steps made when it was shown.
     Undo(u64),
     Connect(Side),
@@ -1037,6 +1042,14 @@ impl App {
             Ask::Connect(side) => {
                 if let Some((0, target)) = answer.filter(|(_, t)| !t.trim().is_empty()) {
                     self.connect(side, target);
+                }
+            }
+            Ask::Changed { path, copy } => {
+                if let Some((1, _)) = answer {
+                    self.store(copy, path, None);
+                } else {
+                    let what = "Nothing was saved there. What you wrote is in";
+                    self.info("Kept", vec![what.into(), copy.display().to_string()]);
                 }
             }
             Ask::Undo(stepped) => {
