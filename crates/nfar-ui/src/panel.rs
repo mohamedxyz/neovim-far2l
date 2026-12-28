@@ -1,7 +1,7 @@
 use crate::{clock, draw, strings, theme};
-use nfar_core::{FileEntry, FileKind, PanelState, SortMode, ViewMode, text};
+use nfar_core::{FileEntry, FileKind, Mark, PanelState, SortMode, ViewMode, text};
 use ratatui::{buffer::Buffer, layout::Rect, style::Style};
-use std::path::Path;
+use std::ffi::OsStr;
 
 /// Top border, column titles, divider, status row and bottom border.
 const CHROME: u16 = 5;
@@ -80,7 +80,8 @@ pub(crate) fn draw_reserving(
         return;
     }
     draw::frame(buf, area, theme::PANEL);
-    title(area, buf, &state.dir, active, reserve);
+    let dir = text::display_name(state.dir.as_os_str());
+    title(area, buf, &dir, active, reserve);
     if area.height < 3 {
         return;
     }
@@ -93,18 +94,18 @@ pub(crate) fn draw_reserving(
     totals(area, buf, state);
 }
 
-fn title(area: Rect, buf: &mut Buffer, dir: &Path, active: bool, reserve: usize) {
+/// The top border's title, shortened from the start.
+pub(crate) fn title(area: Rect, buf: &mut Buffer, path: &str, active: bool, reserve: usize) {
     let inner = usize::from(area.width - 2);
     if inner < 5 {
         return;
     }
-    let path = text::display_name(dir.as_os_str());
-    let mut name = draw::shorten_start(&path, inner - 4);
+    let mut name = draw::shorten_start(path, inner - 4);
     let mut pad = (inner - text::width(&name) - 2) / 2;
     // Keep a stretch of border between the title and whatever is reserved.
     if reserve > 0 && pad + text::width(&name) + 2 >= inner.saturating_sub(reserve) {
         let room = inner.saturating_sub(reserve);
-        name = draw::shorten_start(&path, room.saturating_sub(4));
+        name = draw::shorten_start(path, room.saturating_sub(4));
         pad = room.saturating_sub(text::width(&name) + 2) / 2;
     }
     let style = if active { theme::PANEL_TITLE_ACTIVE } else { theme::PANEL_TITLE };
@@ -252,12 +253,19 @@ fn names(
                     separators(buf, y, cols, details, "│", style);
                 }
             }
+            // A Git tree keeps the last two columns for a gap and the mark.
+            let marked = !state.note.is_empty() && col.width > 2;
+            let room = col.width - if marked { 2 } else { 0 };
             let mut name = text::display_name(&e.name);
             if details {
-                name = align_extension(e, name, col.width);
+                name = align_extension(e, name, room);
             }
-            draw::put(buf, col.x, y, &name, col.width, style);
-            if text::width(&name) > col.width && col.width > 0 {
+            draw::put(buf, col.x, y, &name, room, style);
+            if let Some(&mark) = state.marks.get(&e.name).filter(|_| marked && !e.is_parent()) {
+                let (symbol, style) = mark_cell(mark, cursor);
+                draw::put(buf, col.x + col.width as u16 - 1, y, symbol, 1, style);
+            }
+            if text::width(&name) > room && col.width > 0 {
                 let x = col.x + col.width as u16;
                 draw::put(buf, x, y, "}", 1, theme::PANEL_SELECTED);
             }
@@ -266,6 +274,18 @@ fn names(
             }
         }
     }
+}
+
+fn mark_cell(mark: Mark, cursor: bool) -> (&'static str, Style) {
+    let (symbol, style) = match mark {
+        Mark::Conflict => return ("!", theme::MARK_CONFLICT),
+        Mark::Modified => ("*", theme::MARK_MODIFIED),
+        Mark::Staged => ("+", theme::MARK_STAGED),
+        Mark::Untracked if cursor => return ("?", theme::MARK_UNTRACKED_CURSOR),
+        Mark::Untracked => ("?", theme::MARK_UNTRACKED),
+    };
+    let bar = theme::PANEL_CURSOR.bg.filter(|_| cursor);
+    (symbol, bar.map_or(style, |bg| style.bg(bg)))
 }
 
 fn detail_cells(buf: &mut Buffer, mut x: u16, y: u16, e: &FileEntry, style: Style) {
@@ -331,9 +351,22 @@ fn totals_line<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> String {
     format!(" {} ", strings::totals(&draw::grouped(bytes), files))
 }
 
-/// The folder's own totals, on the bottom border.
+/// The folder's own totals on the bottom border, and the note at its left.
 fn totals(area: Rect, buf: &mut Buffer, state: &PanelState) {
     let line = totals_line(state.entries.iter().filter(|e| !e.is_dir));
     let inner = usize::from(area.width - 2);
-    draw::centered(buf, area.x + 1, area.bottom() - 1, inner, &line, theme::PANEL);
+    let y = area.bottom() - 1;
+    let note = text::display_name(OsStr::new(&state.note));
+    let taken = text::width(&note) + 2;
+    let spare = inner.checked_sub(taken + text::width(&line));
+    let Some(spare) = spare.filter(|_| !note.is_empty()) else {
+        draw::centered(buf, area.x + 1, y, inner, &line, theme::PANEL);
+        return;
+    };
+    // A stretch of border leads up to the note, unless that costs its place.
+    let lead = spare.min(1);
+    draw::put(buf, area.x + 1 + lead as u16, y, &format!(" {note} "), taken, theme::PANEL);
+    // The totals stay in the middle unless the note reaches that far.
+    let at = ((inner - text::width(&line)) / 2).max(lead + taken);
+    draw::put(buf, area.x + 1 + at as u16, y, &line, inner - at, theme::PANEL);
 }

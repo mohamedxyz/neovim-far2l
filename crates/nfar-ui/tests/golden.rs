@@ -5,7 +5,9 @@
 mod common;
 
 use common::*;
-use nfar_core::{KeyCode, KeyModifiers, PickItem, Progress, Side, ViewMode};
+use nfar_core::{
+    KeyCode, KeyModifiers, Mark, PanelState, PickItem, Preview, Progress, Side, ViewMode,
+};
 use nfar_ui::{Dialog, Field, Form, InputLine, Picker, ScreenView, TopMenu, draw_screen, theme};
 use ratatui::{
     buffer::Buffer,
@@ -16,7 +18,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 const CYAN: Color = Color::Rgb(0, 0x80, 0x80);
-const LEGEND: [(char, &str, Style); 19] = [
+const LEGEND: [(char, &str, Style); 20] = [
     ('.', "panel", theme::PANEL),
     ('y', "selected, column title", theme::PANEL_SELECTED),
     ('c', "cursor, active title, input, clock", theme::PANEL_CURSOR),
@@ -36,6 +38,7 @@ const LEGEND: [(char, &str, Style); 19] = [
     ('X', "cursor on executable", theme::PANEL_EXEC.bg(CYAN)),
     ('q', "quiet text in a list", theme::MENU_DIM),
     ('Q', "quiet text in the current row", theme::MENU_CURRENT_DIM),
+    ('u', "untracked mark", theme::MARK_UNTRACKED),
 ];
 
 fn colours(buf: &Buffer) -> Vec<String> {
@@ -228,4 +231,78 @@ fn forms() {
     let mut buf = screen(80, 24, ViewMode::Medium, ViewMode::Medium, false);
     form.draw(buf.area, &mut buf);
     check("form_empty_80x24", &buf);
+}
+
+/// A panel in a Git tree, with one of each mark.
+fn in_git(view: ViewMode, cursor: usize) -> PanelState {
+    let mut p = panel(view);
+    p.note = "main +2 *".into();
+    p.marks = [
+        ("..", Mark::Modified),
+        ("docs", Mark::Modified),
+        ("src", Mark::Conflict),
+        ("a very long file name that does not fit.txt", Mark::Untracked),
+        ("build.sh", Mark::Staged),
+        ("Cargo.toml", Mark::Modified),
+        ("README.md", Mark::Untracked),
+        ("日本語のとても長いファイル名.txt", Mark::Staged),
+    ]
+    .into_iter()
+    .map(|(name, mark)| (name.into(), mark))
+    .collect();
+    p.cursor = cursor;
+    p
+}
+
+fn shown(a: &PanelState, b: &PanelState, preview: Option<(&Preview, usize)>) -> Buffer {
+    let line = InputLine::new("");
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    let view = ScreenView {
+        panels: [a, b],
+        visible: [true; 2],
+        active: Side::Left,
+        command_line: &line,
+        shell: None,
+        preview,
+        modifiers: KeyModifiers::NONE,
+        labels: None,
+        clock: "18:27",
+    };
+    draw_screen(area, &mut buf, &view);
+    buf
+}
+
+#[test]
+fn git_marks() {
+    use ViewMode::{Brief, Full, Medium};
+    // The cursor on a modified file, and on an untracked one.
+    check("marks_80x24", &shown(&in_git(Medium, 8), &in_git(Full, 0), None));
+    check("marks_brief_80x24", &shown(&in_git(Brief, 10), &in_git(Medium, 0), None));
+}
+
+#[test]
+fn quick_view() {
+    let text = Preview {
+        title: "main.rs".into(),
+        info: "text, 12 KB".into(),
+        lines: (1..=40)
+            .map(|i| format!("{i:3}  let x = \"日本語 and a line too long\";"))
+            .collect(),
+        cut: true,
+    };
+    let left = panel(ViewMode::Medium);
+    check("preview_80x24", &shown(&left, &left, Some((&text, 5))));
+}
+
+#[test]
+fn commands_menu() {
+    for height in [24, 12] {
+        let mut buf = screen(80, height, ViewMode::Medium, ViewMode::Medium, false);
+        let mut menu = TopMenu::new(Side::Left);
+        menu.key(key(KeyCode::Right));
+        menu.key(key(KeyCode::Right));
+        menu.draw(buf.area, &mut buf);
+        check(&format!("menu_commands_80x{height}"), &buf);
+    }
 }
