@@ -525,6 +525,8 @@ fn jobs_run_in_the_background_and_queue_up() {
     let copy = app.path("right/a.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
     app.wait_gone("has a question");
+    // Quitting any earlier would ask about the job.
+    app.wait_gone("% ");
     app.quit();
 }
 
@@ -798,7 +800,7 @@ fn leaves_word_of_the_last_folder() {
     app.until("the folder", || left_title(&app).contains("sub"));
     let root = app.quit();
     let sub = root.path().join("left/sub");
-    assert_eq!(fs::read_to_string(&file).unwrap(), sub.to_str().unwrap());
+    assert_eq!(PathBuf::from(fs::read_to_string(&file).unwrap()), sub);
 }
 
 const F12: &str = "\x1b[24~";
