@@ -1,0 +1,21 @@
+                                        
+   ╔═══════ Search in files ════════╗   
+   ║ *.rs                           ║   
+   ║ Containing text:               ║   
+   ║                                ║   
+   ║ [ ] Case sensitive             ║   
+   ╟────────────────────────────────╢   
+   ║      { Find } [ Cancel ]       ║   
+   ╚════════════════════════════════╝   
+                                        
+--- colours ---
+gggggggggggggggggggggggggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggkkkkccccccccccccccccccccccccccggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggccccccccccccccccccccccccccccccggggg
+gggggccccYcccccccccccccggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+ggggggggggggGggggggggGgggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
+gggggggggggggggggggggggggggggggggggggggg
