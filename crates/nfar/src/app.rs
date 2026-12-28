@@ -1032,9 +1032,14 @@ impl App {
                     return;
                 }
                 // The text is a lossy rendering; keep the exact path if untouched.
-                let dest = if text == shown { dest } else { resolve_from(&dir, &text) };
-                if text.ends_with(std::path::is_separator)
-                    && !nfar_vfs::is_virtual(&dest)
+                let mut dest = if text == shown { dest } else { resolve_from(&dir, &text) };
+                let slashed = text.ends_with(std::path::is_separator);
+                // The separator says that the inside of the archive is meant.
+                if slashed && nfar_vfs::is_archive_file(&dest) {
+                    dest.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
+                }
+                if slashed
+                    && !nfar_vfs::is_virtual_target(&dest)
                     && !dest.is_dir()
                     && let Err(e) = nfar_fs::make_folder(&dest)
                 {
@@ -1254,7 +1259,10 @@ impl App {
             JobRequest::Copy { dest, .. } | JobRequest::Move { dest, .. } => Some(dest),
             _ => None,
         };
-        if sources(&request).iter().chain(dest).any(|p| nfar_vfs::is_virtual(p)) {
+        // An archive file being copied or deleted stays with the local engine.
+        if sources(&request).iter().any(|p| nfar_vfs::is_virtual_item(p))
+            || dest.is_some_and(|d| nfar_vfs::is_virtual_target(d))
+        {
             let job = self.vfs.start(request, events);
             Box::new(move || job.cancel())
         } else {

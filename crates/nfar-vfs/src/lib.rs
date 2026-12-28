@@ -5,6 +5,7 @@
 mod archive;
 mod files;
 mod job;
+mod names;
 mod place;
 mod sftp;
 
@@ -32,6 +33,30 @@ pub fn is_virtual(path: &Path) -> bool {
     !matches!(Place::of(path), Place::Local)
 }
 
+/// Whether what is at `path` is away, for whoever copies or deletes it: its
+/// folder is what tells. An archive file is a file like any other.
+pub fn is_virtual_item(path: &Path) -> bool {
+    !matches!(Place::of(path), Place::Local) && !is_archive_file(path)
+}
+
+/// Whether a destination is away. Only a separator at the end makes an
+/// archive file mean the inside of it.
+pub fn is_virtual_target(dest: &Path) -> bool {
+    // `Place` does not see an archive behind a separator.
+    let trimmed: PathBuf = dest.components().collect();
+    let slashed = dest.as_os_str().as_encoded_bytes().last().is_some_and(|&b| is_separator(b));
+    if slashed { is_virtual(&trimmed) } else { is_virtual_item(&trimmed) }
+}
+
+/// Whether `path` is an archive file itself, and not something in one.
+pub fn is_archive_file(path: &Path) -> bool {
+    matches!(Place::of(path), Place::Archive { inner, .. } if inner.is_empty())
+}
+
+fn is_separator(byte: u8) -> bool {
+    std::path::is_separator(char::from(byte))
+}
+
 /// Stops the job when told to. Dropping it does not.
 #[derive(Debug, Clone)]
 pub struct VfsJob {
@@ -57,7 +82,11 @@ impl Vfs {
     /// Like `nfar_fs::read_dir`: with `..` first, folders before files is up to `sort`.
     pub fn read_dir(&self, dir: &Path, hidden: bool) -> Result<Vec<FileEntry>> {
         let (files, inner) = self.files(dir)?;
-        files::read_dir(&*files, &inner, hidden)
+        let mut entries = files::read_dir(&*files, &inner, hidden)?;
+        if cfg!(windows) && is_virtual(dir) {
+            entries.iter_mut().for_each(|e| names::guard(&mut e.name));
+        }
+        Ok(entries)
     }
 
     /// The home folder on a machine, as `ssh://…`. `target` is what `ssh` takes:
@@ -102,7 +131,11 @@ impl Vfs {
 
     /// Whatever is behind a path, and the path in there.
     fn files(&self, path: &Path) -> Result<(Arc<dyn Files>, Vec<u8>)> {
-        Ok(match Place::of(path) {
+        let place = Place::of(path);
+        if cfg!(windows) && place != Place::Local && names::is_guarded(path.as_os_str()) {
+            anyhow::bail!(names::REFUSED);
+        }
+        Ok(match place {
             Place::Local => (Arc::new(files::Disk), path.as_os_str().as_encoded_bytes().to_vec()),
             Place::Archive { file, inner } => (self.archives.open(&file)?, inner),
             Place::Machine { target, path } => (self.machines.connect(&target)?, path),
