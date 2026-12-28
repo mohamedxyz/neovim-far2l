@@ -15,6 +15,10 @@ enum Node {
     Link(Vec<u8>),
 }
 
+/// The folder listed, the listings to let by, the one above it to replace and
+/// what the link there leads to.
+type SwapAbove = (Vec<u8>, u32, Vec<u8>, Vec<u8>);
+
 #[derive(Default)]
 struct State {
     nodes: BTreeMap<Vec<u8>, Node>,
@@ -28,8 +32,17 @@ struct State {
     edits: Vec<(Vec<u8>, Vec<u8>)>,
     /// Folders that become links to another just after this operation on them.
     swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
+    /// The same, for a folder above the one listed: what is listed, after how
+    /// many times, and the folder that becomes a link to another.
+    swaps_above: Vec<SwapAbove>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
+    /// How many times something has been asked about.
+    asked: u32,
+    /// How many times a folder has been listed.
+    listed: u32,
+    /// Folders in which a marker is refused, as often as said.
+    denied: Vec<(Vec<u8>, u32)>,
 }
 
 /// A machine or an archive in memory.
@@ -145,6 +158,7 @@ fn child<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
 impl Files for Memory {
     fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
         let mut state = self.0.lock().unwrap();
+        state.listed += 1;
         Self::trip(&mut state, "list", dir)?;
         // Opening a folder follows a link in its place.
         let dir = match state.nodes.get(&through_links(&state, dir)) {
@@ -157,11 +171,23 @@ impl Files for Memory {
         let claimed = state.claims.iter().filter(|c| c.0 == dir).map(|c| c.1.clone());
         let found = real.chain(claimed).collect();
         Self::swap(&mut state, "list", dir);
+        if let Some(at) = state.swaps_above.iter().position(|s| s.0 == dir) {
+            if state.swaps_above[at].1 > 0 {
+                state.swaps_above[at].1 -= 1;
+            } else {
+                let (_, _, path, target) = state.swaps_above.remove(at);
+                let below = [&path[..], b"/"].concat();
+                state.nodes.retain(|p, _| !p.starts_with(&below));
+                state.nodes.insert(path, Node::Link(target));
+            }
+        }
         Ok(found)
     }
 
     fn stat(&self, path: &[u8]) -> io::Result<Item> {
         let mut state = self.0.lock().unwrap();
+        state.asked += 1;
+        Self::trip(&mut state, "stat", path)?;
         // Looking for another job's temporary file, by the folder it would be in.
         if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
             Self::trip(&mut state, "probe", &path[..at.max(1)])?;
@@ -202,6 +228,15 @@ impl Files for Memory {
     fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
         if self.0.lock().unwrap().nodes.contains_key(path) {
             return Err(ErrorKind::AlreadyExists.into());
+        }
+        if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
+            let mut state = self.0.lock().unwrap();
+            Self::trip(&mut state, "marker", &path[..at.max(1)])?;
+            let folder = &path[..at.max(1)];
+            if let Some((_, times)) = state.denied.iter_mut().find(|d| d.0 == folder && d.1 > 0) {
+                *times -= 1;
+                return Err(ErrorKind::PermissionDenied.into());
+            }
         }
         let mut data = Vec::new();
         content.read_to_end(&mut data)?;
@@ -290,6 +325,9 @@ impl World {
             ("ssh://o", memory(&self.other), SideKind::Machine),
             ("ssh://d", Arc::new(Disk), SideKind::Machine),
             ("arc:", memory(&self.archive), SideKind::Archive),
+            // The machine again, listing no names that begin with a dot.
+            ("ssh://dot", Arc::new(HidesDots(self.machine.clone())), SideKind::Machine),
+            ("ssh://me@dot", Arc::new(HidesDots(self.machine.clone())), SideKind::Machine),
             // The other machine again, with names that ignore case and form.
             ("ssh://f", Arc::new(Folding(self.other.clone())), SideKind::Machine),
         ];
@@ -804,6 +842,10 @@ impl Files for Folding {
         self.0.read_link(&self.stored(path))
     }
 
+    fn make_link(&self, path: &[u8], target: &[u8]) -> io::Result<()> {
+        self.0.make_link(&self.stored(path), target)
+    }
+
     fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
         self.0.write(&self.stored(path), content, new)
     }
@@ -896,19 +938,43 @@ fn a_source_written_to_during_a_move_is_kept_however_it_is_dated() {
 }
 
 #[test]
-fn a_big_file_that_was_just_written_is_not_read_twice_but_kept() {
-    let big = Node::File(vec![7; COMPARED as usize + 1], 0o644);
-    let world = World::new(&[("/big", big)]);
-    let report = world.run(moving("ssh://h/big", "ssh://o/"), &[], &[]);
-    assert_eq!(report.errors, [TOO_NEW]);
-    assert!(world.machine.has("/big") && world.other.has("/big"));
+fn a_big_file_that_was_just_written_is_read_again_and_moved() {
+    let big = Node::File(vec![7; (16 << 20) + 1], 0o644);
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    // Written within the second, or by a clock that is ahead.
+    for modified in [None, Some(ahead)] {
+        let world = World::new(&[("/big", big.clone())]);
+        world.machine.0.lock().unwrap().modified = modified;
+        let report = world.run(moving("ssh://h/big", "ssh://o/"), &[], &[]);
+        assert!(report.errors.is_empty(), "{modified:?}: {report:?}");
+        assert!(!world.machine.has("/big") && world.other.has("/big"));
+    }
+}
 
-    // An old date is taken at its word.
-    let old = SystemTime::now() - Duration::from_secs(60);
-    world.machine.0.lock().unwrap().modified = Some(old);
-    let report = world.run(moving("ssh://h/big", "ssh://o/again"), &[], &[]);
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert!(!world.machine.has("/big"));
+#[test]
+fn reading_a_source_again_shows_and_can_be_cancelled() {
+    let world = World::new(&[("/big", Node::File(vec![7; 200 << 10], 0o644))]);
+    world.machine.0.lock().unwrap().delay = Duration::from_millis(3);
+    let (rx, cancel) = world.start(moving("ssh://h/big", "ssh://o/"));
+    let mut shown = false;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)).expect("the job went quiet") {
+            // The file is counted once copied; what moves after that is the check.
+            JobEvent::Progress(_, p) if p.files_done == 1 && p.file_done < p.file_total => {
+                shown |= p.file_done > 0;
+                if shown {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            JobEvent::Error { message, .. } => panic!("{message}"),
+            JobEvent::Done { cancelled, .. } => {
+                assert!(shown && cancelled);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(world.machine.has("/big") && world.other.has("/big"));
 }
 
 fn swapping(world: &World, (op, after): (&'static str, u32), path: &str, target: &str) {
@@ -1100,4 +1166,249 @@ fn what_comes_from_elsewhere_gets_no_more_than_the_umask_allows() {
     assert!(report.errors.is_empty(), "{report:?}");
     // The test's folder entries all say 0o755.
     assert_eq!((mode("d/open"), mode("d")), (mode("usual"), mode("usual") & 0o755));
+}
+
+#[test]
+fn a_marker_that_cannot_be_written_does_not_let_a_folder_into_itself() {
+    let nodes = [
+        ("/d", Node::Folder),
+        ("/d/f", file("f")),
+        ("/d/sub", Node::Folder),
+        ("/d/sub/g", file("g")),
+    ];
+    for request in [copy("ssh://h/d", "ssh://me@h/d/sub"), moving("ssh://h/d", "ssh://me@h/d/sub")]
+    {
+        let world = World::new(&nodes);
+        let before = world.machine.paths();
+        // Once, as when the connection is lost just then.
+        world.machine.fail("marker", "/d/sub/d", 1);
+        let report = world.run(request, &[], &[ErrorReply::Retry]);
+        assert_eq!(report.errors, ["marker failed", INTO_ITSELF]);
+        assert_eq!(world.machine.paths(), before);
+    }
+}
+
+#[test]
+fn a_folder_that_takes_no_marker_has_the_ones_below_looked_at() {
+    // `/s/p/s` is what `/s` would be merged into, and takes nothing new.
+    let world = World::new(&[
+        ("/s", Node::Folder),
+        ("/s/p", Node::Folder),
+        ("/s/p/s", Node::Folder),
+        ("/s/p/s/p", Node::Folder),
+    ]);
+    let before = world.machine.paths();
+    world.machine.0.lock().unwrap().denied.push((b"/s/p/s".to_vec(), u32::MAX));
+    let report = world.run(copy("ssh://h/s", "ssh://me@h/s/p"), &[], &[]);
+    assert_eq!(report.errors, [INTO_ITSELF]);
+    assert_eq!(world.machine.paths(), before);
+}
+
+#[test]
+fn a_destination_that_cannot_be_looked_at_is_not_taken_for_a_new_name() {
+    let nodes = [("/proj", Node::Folder), ("/proj/readme", file("r"))];
+    for answer in [ErrorReply::Retry, ErrorReply::Skip] {
+        let world = World::new(&nodes);
+        world.other.0.lock().unwrap().nodes.insert(b"/existing".to_vec(), Node::Folder);
+        world.other.fail("stat", "/existing", 1);
+        let report = world.run(moving("ssh://h/proj", "ssh://o/existing"), &[], &[answer]);
+        assert_eq!(report.errors, ["stat failed"]);
+        if answer == ErrorReply::Retry {
+            assert_eq!(
+                world.other.paths(),
+                ["/", "/existing", "/existing/proj", "/existing/proj/readme"]
+            );
+        } else {
+            assert_eq!(world.other.paths(), ["/", "/existing"]);
+            assert!(world.machine.has("/proj/readme"));
+        }
+    }
+}
+
+#[test]
+fn a_link_does_not_replace_what_it_leads_to() {
+    let link = |to: &str| Node::Link(to.into());
+    let world = World::new(&[
+        ("/real", file("precious")),
+        ("/l", link("real")),
+        ("/m", link("l")),
+        ("/k", Node::Folder),
+        ("/k/real", link("../real")),
+    ]);
+    let before = world.machine.paths();
+    // By the link, by a chain of them, and by one that would lead elsewhere
+    // from where it goes, over the file it leads to from where it is.
+    for (source, dest) in [("l", "real"), ("m", "real"), ("m", "l"), ("k/real", "real")] {
+        for there in ["ssh://h", "ssh://me@h"] {
+            // Under another name of the machine, only what the new link would
+            // lead to from where it goes is known.
+            if source == "k/real" && there == "ssh://me@h" {
+                continue;
+            }
+            let (source, dest) = (format!("ssh://h/{source}"), format!("{there}/{dest}"));
+            for request in [copy(&source, &dest), moving(&source, &dest)] {
+                let report = world.run(request, &[ConflictReply::Overwrite], &[]);
+                assert_eq!(report.errors, [SAME_FILE], "{source} {dest}");
+                assert_eq!(world.machine.paths(), before);
+                assert_eq!(world.machine.data("/real"), b"precious");
+            }
+        }
+    }
+
+    // Spelled another way, on a machine that takes both for one.
+    let mut state = world.other.0.lock().unwrap();
+    state.nodes.insert(b"/Real".to_vec(), file("precious"));
+    state.nodes.insert(b"/l".to_vec(), link("real"));
+    drop(state);
+    let report = world.run(moving("ssh://f/l", "ssh://f/Real"), &[ConflictReply::Overwrite], &[]);
+    assert_eq!(report.errors, [SAME_FILE]);
+    assert_eq!(world.other.data("/Real"), b"precious");
+
+    // A link over another file is as it was.
+    world.machine.0.lock().unwrap().nodes.insert(b"/other".to_vec(), file("o"));
+    let report = world.run(copy("ssh://h/l", "ssh://h/other"), &[ConflictReply::Overwrite], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+}
+
+#[test]
+fn writing_over_many_files_without_latin_names_lists_their_folder_little() {
+    // All of them look alike without what is not ASCII, and some are new.
+    for new_every in [0_u32, 2] {
+        let name = |i: u32| {
+            let digit = |k: u32| char::from_u32(0x4e00 + (i >> (4 * k) & 15)).unwrap();
+            format!("/d/{}{}{}.jpg", digit(0), digit(1), digit(2))
+        };
+        let world = World::new(&[("/d", Node::Folder)]);
+        world.other.0.lock().unwrap().nodes.insert(b"/d".to_vec(), Node::Folder);
+        for i in 0..1000 {
+            world.other.0.lock().unwrap().nodes.insert(name(i).into(), file("new"));
+            if new_every == 0 || i % new_every != 0 {
+                world.machine.0.lock().unwrap().nodes.insert(name(i).into(), file("old"));
+            }
+        }
+        let report = world.run(copy("ssh://o/d", "ssh://h/"), &[ConflictReply::OverwriteAll], &[]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(world.machine.data(&name(999)), b"new");
+        let listed = world.machine.0.lock().unwrap().listed;
+        assert!(listed <= 5, "{new_every}: {listed} listings");
+    }
+}
+
+#[test]
+fn a_swap_higher_up_is_seen_before_anything_below_is_deleted() {
+    let nodes = [
+        ("/junk", Node::Folder),
+        ("/junk/a", Node::Folder),
+        ("/junk/a/sub", Node::Folder),
+        ("/junk/a/sub/f", file("j")),
+        ("/keep", Node::Folder),
+        ("/keep/sub", Node::Folder),
+        ("/keep/sub/f", file("precious")),
+    ];
+    let wipe = JobRequest::Wipe { paths: vec!["ssh://h/junk".into()] };
+    // The listings before the one that the job goes by: one to count, and for
+    // a move one to see that the target is elsewhere.
+    for (request, before) in [(wipe, 1), (moving("ssh://h/junk", "ssh://o/"), 2)] {
+        let world = World::new(&nodes);
+        let swap = (b"/junk/a/sub".to_vec(), before, b"/junk/a".to_vec(), b"/keep".to_vec());
+        world.machine.0.lock().unwrap().swaps_above.push(swap);
+        let report = world.run(request, &[], &[]);
+        assert_eq!(report.errors.first().map(String::as_str), Some(SWAPPED), "{report:?}");
+        assert_eq!(world.machine.data("/keep/sub/f"), b"precious");
+    }
+}
+
+/// A server which leaves names with a dot out of its listings, though it
+/// answers for them when asked.
+struct HidesDots(Arc<Memory>);
+
+impl Files for HidesDots {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        let mut items = self.0.list(dir)?;
+        items.retain(|item| !item.name.starts_with(b"."));
+        Ok(items)
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        self.0.stat(path)
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        self.0.read(path)
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.read_link(path)
+    }
+
+    fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
+        self.0.write(path, content, new)
+    }
+
+    fn make_dir(&self, path: &[u8]) -> io::Result<()> {
+        self.0.make_dir(path)
+    }
+
+    fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        self.0.remove(path, is_dir)
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
+        self.0.rename(from, to, replace)
+    }
+}
+
+#[test]
+fn where_the_marker_cannot_be_looked_for_nothing_is_moved_between_folders() {
+    // Only folders, so that no file's own test would save them.
+    let nodes = [
+        ("/p", Node::Folder),
+        ("/p/d", Node::Folder),
+        ("/p/d/e", Node::Folder),
+        ("/p/d/e/last", Node::Folder),
+    ];
+    let world = World::new(&nodes);
+    let before = world.machine.paths();
+    // Onto itself, into itself, and somewhere that is in fact elsewhere.
+    for dest in ["ssh://me@dot/p", "ssh://me@dot/p/d/e", "ssh://me@dot/q"] {
+        world.machine.make_dir(b"/q").unwrap();
+        let report = world.run(moving("ssh://dot/p/d", dest), &[], &[]);
+        assert_eq!(report.errors, [UNSEEN], "{dest}");
+        world.machine.remove(b"/q", true).unwrap();
+        assert_eq!(world.machine.paths(), before, "{dest}");
+    }
+
+    // A copy goes ahead where the names say that it is elsewhere.
+    for dest in ["ssh://me@dot/p", "ssh://me@dot/p/d/e"] {
+        let report = world.run(copy("ssh://dot/p/d", dest), &[], &[]);
+        assert_eq!(report.errors, [INTO_ITSELF], "{dest}");
+        assert_eq!(world.machine.paths(), before, "{dest}");
+    }
+    world.machine.make_dir(b"/q").unwrap();
+    let report = world.run(copy("ssh://dot/p/d", "ssh://me@dot/q"), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(world.machine.has("/q/d/e/last"));
+}
+
+#[test]
+fn a_plain_copy_asks_little_about_each_file() {
+    let world = World::new(&[("/d", Node::Folder)]);
+    fs::create_dir(world.path("up")).unwrap();
+    for i in 0..100 {
+        world.machine.0.lock().unwrap().nodes.insert(format!("/d/{i}").into(), file("x"));
+        fs::write(world.path("up").join(i.to_string()), "x").unwrap();
+    }
+    let asked = |m: &Memory| std::mem::take(&mut m.0.lock().unwrap().asked);
+
+    // Up: what is there, and the folder before writing and before renaming.
+    let report = world.run(copy(world.path("up"), "ssh://o/"), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let up = asked(&world.other);
+    assert!(up <= 310, "{up}");
+
+    // Down: what it is, once to count it and once to copy it.
+    let report = world.run(copy("ssh://h/d", world.disk.path()), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let down = asked(&world.machine);
+    assert!(down <= 110, "{down}");
 }

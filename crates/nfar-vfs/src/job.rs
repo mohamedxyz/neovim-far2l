@@ -34,10 +34,9 @@ const NO_TRASH: &str = "There is no trash here. Delete for good instead.";
 const SAME_FILE: &str = "source and target are the same file";
 const INTO_ITSELF: &str = "cannot copy or move a directory into itself";
 const UNPROVEN: &str = "cannot tell whether this is also the new file, so it was kept";
+const UNSEEN: &str =
+    "cannot tell whether the destination is inside the source, so nothing was moved";
 const CHANGED: &str = "source changed while being moved; it was kept";
-const TOO_NEW: &str = "written to just before the move, and too big to read again; it was kept";
-/// The most read again to make sure that a source has not changed.
-const COMPARED: u64 = 16 << 20;
 const SWAPPED: &str = "the folder was replaced while the job was in it";
 /// Deeper than any real tree; a lying server could otherwise go on for ever.
 const DEPTH: usize = 512;
@@ -72,7 +71,11 @@ fn run_on(
         ignore_errors: false,
         skipped: 0,
         written: HashMap::new(),
+        listed: records::Listed::new(),
         inside: Vec::new(),
+        all_seen: false,
+        top: Vec::new(),
+        apart: None,
         open: Box::new(open),
         lives: Vec::new(),
     };
@@ -227,8 +230,16 @@ struct Job {
     skipped: u64,
     /// What this job wrote on the target's side, by `loose` spelling.
     written: HashMap<String, Vec<Vec<u8>>>,
+    /// What was found in folders there, to tell such spellings apart.
+    listed: records::Listed,
     /// The folders being worked in, on both sides, with the innermost last.
     inside: Vec<(Side, Vec<u8>)>,
+    /// All of those have been looked at since the list of them last changed.
+    all_seen: bool,
+    /// The source being transferred.
+    top: Vec<u8>,
+    /// A target folder shown not to be inside `top`, which goes for all below.
+    apart: Option<Vec<u8>>,
     /// Gives the side that a folder is on.
     open: Box<dyn Fn(&Path) -> Opened + Send>,
     /// The sides in use, to open again.
@@ -450,6 +461,23 @@ impl Job {
         Ok(())
     }
 
+    /// Before a removal on another machine, make sure of the folders above it
+    /// as well as the innermost: a link in place of any of them would lead the
+    /// removal elsewhere. Once for the removals from a folder, which costs
+    /// little, and `anew` for the removal of a folder.
+    fn look_above(&mut self, anew: bool) -> io::Result<()> {
+        if anew || !self.all_seen {
+            for (side, folder) in &self.inside {
+                // Those on this disk are all looked at every time anyway.
+                if !side.disk() {
+                    still_folder(side, folder)?;
+                }
+            }
+            self.all_seen = true;
+        }
+        Ok(())
+    }
+
     /// Run `op` on `path` until it works or the user gives up on it.
     fn attempt<T>(
         &mut self,
@@ -599,6 +627,7 @@ impl Job {
             };
             // What was listed is only its content if it is still a folder.
             self.inside.push((side.clone(), path.to_vec()));
+            self.all_seen = false;
             let listed = self.attempt(side, path, || still_folder(side, path))?.is_some();
             empty = all && listed;
             if listed {
@@ -607,12 +636,14 @@ impl Job {
                 }
             }
             self.inside.pop();
+            self.all_seen = false;
         }
         let mut removed = false;
         if empty {
             removed = loop {
                 self.check()?;
-                match self.still_inside().and_then(|()| side.files.remove(path, folder)) {
+                let seen = self.look_above(folder).and_then(|()| self.still_inside());
+                match seen.and_then(|()| side.files.remove(path, folder)) {
                     Ok(()) => break true,
                     Err(e) => {
                         if !self.error_at(side.shown(path), e)? {

@@ -1,16 +1,14 @@
 //! Copy and move.
 
 use super::{
-    CHANGED, COMPARED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY,
-    READ_ONLY_SOURCE, SAME_FILE, Side, SideKind, TOO_NEW, UNPROVEN, may_create, one_machine,
-    printable, still_folder,
+    CHANGED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY, READ_ONLY_SOURCE,
+    SAME_FILE, Side, SideKind, UNPROVEN, UNSEEN, may_create, one_machine, printable, still_folder,
 };
 use crate::files::{Item, ItemKind, NewFile, is_plain_name, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The most read at once, so that cancelling and progress stay lively.
@@ -152,38 +150,6 @@ fn find(side: &Side, dir: &[u8], name: &[u8], depth: usize) -> io::Result<Option
     Ok(None)
 }
 
-/// Read `source` again and compare it with the copy at `target`.
-fn unchanged(
-    Ends { from, to, .. }: Ends,
-    source: &[u8],
-    target: &[u8],
-    item: &Item,
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let changed = || Err(io::Error::other(CHANGED));
-    if matches!(item.kind, ItemKind::Link { .. }) {
-        let same = from.files.read_link(source)? == to.files.read_link(target)?;
-        return if same { Ok(()) } else { changed() };
-    }
-    if item.size > COMPARED {
-        return Err(io::Error::other(TOO_NEW));
-    }
-    let (mut old, mut new) = (from.files.read(source)?, to.files.read(target)?);
-    let (mut a, mut b) = (vec![0; CHUNK], vec![0; CHUNK]);
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::other("cancelled"));
-        }
-        let n = read_full(&mut *old, &mut a)?;
-        if read_full(&mut *new, &mut b)? != n || a[..n] != b[..n] {
-            return changed();
-        }
-        if n == 0 {
-            return Ok(());
-        }
-    }
-}
-
 /// Fill `buf`, stopping short only at the end.
 fn read_full(from: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
@@ -303,7 +269,31 @@ impl Job {
         self.progress.files_total += total.0;
         self.progress.bytes_total = self.progress.bytes_total.saturating_add(total.1);
 
-        let into = to.is_folder(dest);
+        // Only an answer says that there is no folder: taking a lost connection
+        // for that would pour a folder's content into the destination itself.
+        let into = loop {
+            self.check()?;
+            match to.files.stat(dest) {
+                Ok(found) => {
+                    let kind = found.kind;
+                    break matches!(kind, ItemKind::Folder | ItemKind::Link { to_folder: true });
+                }
+                // A path through a file, or a name that cannot be, is one too.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    break false;
+                }
+                Err(e) => {
+                    if !self.error_at(to.shown(dest), e)? {
+                        return Ok(());
+                    }
+                }
+            }
+        };
         let make = !into && folder;
         if make {
             while to.files.stat(dest).is_ok() {
@@ -329,6 +319,8 @@ impl Job {
             {
                 continue;
             }
+            self.top.clone_from(source);
+            self.apart = None;
             self.transfer(ends, source, &mut target, 0)?;
         }
         Ok(())
@@ -346,9 +338,9 @@ impl Job {
         loop {
             self.check()?;
             // A step that failed may have left its folders there.
-            self.inside.truncate(within);
+            self.leave(within);
             let step = self.step(ends, source, target, &mut renamed, depth);
-            self.inside.truncate(within);
+            self.leave(within);
             match step {
                 Ok(Some(complete)) => return Ok(complete),
                 Ok(None) => {}
@@ -359,6 +351,14 @@ impl Job {
                     }
                 }
             }
+        }
+    }
+
+    /// Forget the folders below the first `depth` being worked in.
+    fn leave(&mut self, depth: usize) {
+        if self.inside.len() > depth {
+            self.inside.truncate(depth);
+            self.all_seen = false;
         }
     }
 
@@ -468,7 +468,7 @@ impl Job {
             self.scan(from, source, &mut inside, depth)?;
             match from.files.rename(source, target, false) {
                 Ok(()) => {
-                    self.record(target);
+                    self.record(to, target, false);
                     self.progress.files_done += inside.0;
                     self.progress.bytes_done = self.progress.bytes_done.saturating_add(inside.1);
                     return Ok(Some(true));
@@ -485,19 +485,26 @@ impl Job {
         if absent {
             self.still_inside().map_err(|e| fail(to, target, e))?;
             match to.files.make_dir(target) {
-                Ok(()) => self.record(target),
+                Ok(()) => self.record(to, target, !mv),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
                 Err(e) => return Err(fail(to, target, e)),
             }
         }
-        // Deeper down, the target is inside one that has been looked at.
-        if depth == 0
-            && let Err(e) = self.apart(ends, source, target, absent)
-        {
-            if absent {
-                let _ = to.files.remove(target, true);
+        // Nothing is gone into before this folder, or one above it, has been
+        // shown to be elsewhere: a retry comes by here again.
+        let known = self.apart.as_ref().is_some_and(|above| within(to, target, above));
+        if !known {
+            match self.apart(ends, source, target, absent) {
+                Ok(true) => self.apart = Some(target.to_vec()),
+                // Then the folders below are looked at one by one.
+                Ok(false) => {}
+                Err(e) => {
+                    if absent {
+                        let _ = to.files.remove(target, true);
+                    }
+                    return Err(e);
+                }
             }
-            return Err(e);
         }
         // The listing was of this folder only if it still is one.
         still_folder(from, source).map_err(|e| fail(from, source, e))?;
@@ -505,6 +512,7 @@ impl Job {
             self.inside.push((from.clone(), source.to_vec()));
         }
         self.inside.push((to.clone(), target.to_vec()));
+        self.all_seen = false;
         for name in names {
             if !may_create(to, &name) {
                 let why = format!("refusing the name \"{}\"", printable(&name));
@@ -521,37 +529,67 @@ impl Job {
             apply_dir_meta(target, Self::mode_for(ends, item), item);
         }
         if mv && complete {
-            still_folder(from, source).map_err(|e| fail(from, source, e))?;
-            complete = self.attempt(from, source, || from.files.remove(source, true))?.is_some();
+            complete = loop {
+                self.check()?;
+                let seen = self.look_above(true).and_then(|()| still_folder(from, source));
+                match seen.and_then(|()| from.files.remove(source, true)) {
+                    Ok(()) => break true,
+                    Err(e) => {
+                        if !self.error_at(from.shown(source), e)? {
+                            break false;
+                        }
+                    }
+                }
+            };
         }
         Ok(Some(complete))
     }
 
-    /// Make sure that the folder `target` is neither `source` nor inside it,
-    /// by looking all through `source` for a file put into `target`. Names
-    /// cannot tell: one folder may be reached in many ways.
+    /// Make sure that the folder `target` is neither `source` nor inside the
+    /// source being transferred, by looking all through that for a file put
+    /// into `target`. Names cannot tell: one folder may be reached in many
+    /// ways. False means that nothing could be put there to look for.
     fn apart(
         &self,
         Ends { mv, from, to }: Ends,
         source: &[u8],
         target: &[u8],
         absent: bool,
-    ) -> Result<(), Fail> {
+    ) -> Result<bool, Fail> {
         if from.kind == SideKind::Archive {
-            return Ok(());
+            return Ok(true);
         }
         let path = temp_beside(to.disk(), &to.join(target, b"probe"));
         let probe = Temp { side: to, path, keep: false };
         if let Err(e) = to.files.write(&probe.path, &mut io::empty(), NewFile::default()) {
             // A folder that was there already might be the source itself,
             // and a move would then take it away.
-            return if mv && !absent { Err(fail(to, target, e)) } else { Ok(()) };
+            // Only a copy into a folder that may not be written to goes on:
+            // after anything else, such as a lost connection, nothing is known.
+            return match e.kind() {
+                ErrorKind::PermissionDenied if !mv && !absent => Ok(false),
+                _ => Err(fail(to, target, e)),
+            };
+        }
+        // Not finding it below the source means nothing if the server leaves it
+        // out of listings, as some do with names that begin with a dot.
+        let listed = to.files.list(target).map_err(|e| fail(to, target, e))?;
+        if !listed.iter().any(|item| item.name == to.name(&probe.path)) {
+            if mv {
+                return Err(fail(from, source, UNSEEN));
+            }
+            // Then only the names can tell, as far as they can.
+            return if within(from, &real(to, target), &real(from, &self.top)) {
+                Err(fail(from, source, INTO_ITSELF))
+            } else {
+                Ok(true)
+            };
         }
         self.check()?;
-        match find(from, source, to.name(&probe.path), 0) {
-            Ok(Some(true)) if !absent => Err(fail(from, source, SAME_FILE)),
+        match find(from, &self.top, to.name(&probe.path), 0) {
+            Ok(Some(true)) if !absent && self.top == source => Err(fail(from, source, SAME_FILE)),
             Ok(Some(_)) => Err(fail(from, source, INTO_ITSELF)),
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(true),
             Err(e) => Err(fail(from, source, e)),
         }
     }
@@ -573,11 +611,23 @@ impl Job {
                 "special files (pipes, sockets, devices) are not copied",
             ));
         }
-        self.still_inside().map_err(|e| fail(to, target, e))?;
+        // A link over what it leads to would leave neither.
+        if overwrite && matches!(item.kind, ItemKind::Link { .. }) {
+            let text = from.files.read_link(source).map_err(|e| fail(from, source, e))?;
+            let aim = real(to, target);
+            // From where it goes, and from where it is.
+            if self.leads_to(to, &text, target, &aim)
+                || one_machine(from, to) && self.leads_to(from, &text, source, &aim)
+            {
+                return Err(fail(from, source, SAME_FILE));
+            }
+        }
         if mv && one_machine(from, to) {
+            // Copying looks again, as late as it can, before it writes.
+            self.still_inside().map_err(|e| fail(to, target, e))?;
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
-                    self.record(target);
+                    self.record(to, target, false);
                     self.progress.files_done += 1;
                     if item.kind == ItemKind::File {
                         self.progress.bytes_done =
@@ -600,7 +650,13 @@ impl Job {
         // What did not arrive is not counted.
         let mut temp = temp.inspect_err(|_| self.progress.bytes_done = before)?;
         self.check()?;
-        let same = same_file(ends, source, target, &temp.path, overwrite);
+        // A copy where nothing was cannot have written over its source, and
+        // keeps the source in any case: then there is nothing to ask.
+        let same = if mv || overwrite {
+            same_file(ends, source, target, &temp.path, overwrite)
+        } else {
+            Same::No
+        };
         if matches!(same, Same::Yes) {
             return Err(fail(from, source, SAME_FILE));
         }
@@ -613,7 +669,7 @@ impl Job {
             }
             Err(e) => return Err(fail(to, target, e)),
         }
-        self.record(target);
+        self.record(to, target, !mv && !overwrite);
         self.progress.files_done += 1;
         self.tick();
         if !mv {
@@ -625,20 +681,92 @@ impl Job {
         }
         // A size and a time to the second can stay as they were through a write.
         let fresh = item.modified.is_none_or(|t| t + Duration::from_secs(2) >= began);
-        let cancel = self.cancel.clone();
-        let folders = self.inside.clone();
-        let removed = self.attempt(from, source, || {
-            let now = from.files.stat(source)?;
-            if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
-                return Err(io::Error::other(CHANGED));
+        loop {
+            self.check()?;
+            match self.remove_source(ends, source, target, item, fresh) {
+                Ok(()) => return Ok(Some(true)),
+                Err(e) => {
+                    if !self.error_at(from.shown(source), e)? {
+                        return Ok(Some(false));
+                    }
+                }
             }
-            if fresh {
-                unchanged(ends, source, target, item, &cancel)?;
+        }
+    }
+
+    /// Delete a source that has been copied, if it is still what was copied.
+    /// `fresh` says that it may have changed without its size or time showing it.
+    fn remove_source(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+        fresh: bool,
+    ) -> io::Result<()> {
+        let from = ends.from;
+        let now = from.files.stat(source)?;
+        if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
+            return Err(io::Error::other(CHANGED));
+        }
+        if fresh {
+            self.unchanged(ends, source, target, item)?;
+        }
+        self.look_above(false)?;
+        all_folders(&self.inside)?;
+        from.files.remove(source, false)
+    }
+
+    /// Read `source` again and compare it with the copy at `target`, however
+    /// big: the file's own bar runs a second time.
+    fn unchanged(
+        &mut self,
+        Ends { from, to, .. }: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+    ) -> io::Result<()> {
+        let changed = || Err(io::Error::other(CHANGED));
+        if matches!(item.kind, ItemKind::Link { .. }) {
+            let same = from.files.read_link(source)? == to.files.read_link(target)?;
+            return if same { Ok(()) } else { changed() };
+        }
+        let (mut old, mut new) = (from.files.read(source)?, to.files.read(target)?);
+        let (mut a, mut b) = (vec![0; CHUNK], vec![0; CHUNK]);
+        self.progress.file_done = 0;
+        loop {
+            self.check().map_err(|_| io::Error::other("cancelled"))?;
+            let n = read_full(&mut *old, &mut a)?;
+            if read_full(&mut *new, &mut b)? != n || a[..n] != b[..n] {
+                return changed();
             }
-            all_folders(&folders)?;
-            from.files.remove(source, false)
-        })?;
-        Ok(Some(removed.is_some()))
+            if n == 0 {
+                return Ok(());
+            }
+            self.progress.file_done += n as u64;
+            self.tick();
+        }
+    }
+
+    /// Whether a link at `at` saying `text` leads to `aim`, through however
+    /// many other links.
+    fn leads_to(&self, side: &Side, text: &[u8], at: &[u8], aim: &[u8]) -> bool {
+        let (mut text, mut at) = (text.to_vec(), at.to_vec());
+        for _ in 0..40 {
+            let next = if text.starts_with(b"/") || side.disk() && is_absolute(&text) {
+                text
+            } else {
+                side.join(side.parent(&at), &text)
+            };
+            if self.one_and_the_same(side, &real(side, &next), aim) {
+                return true;
+            }
+            match side.files.read_link(&next) {
+                Ok(further) => (text, at) = (further, next),
+                Err(_) => break,
+            }
+        }
+        false
     }
 
     fn copy_link<'a>(
@@ -708,6 +836,10 @@ impl Job {
             return Ok(temp);
         }
     }
+}
+
+fn is_absolute(path: &[u8]) -> bool {
+    crate::files::os_string(path).is_ok_and(|p| std::path::Path::new(&p).is_absolute())
 }
 
 /// Force a new file on the local disk out of the cache. Other sides have no way.
