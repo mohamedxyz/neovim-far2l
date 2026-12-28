@@ -716,14 +716,14 @@ fn search_puts_the_cursor_on_the_match() {
     app.send(CTRL_F);
     app.wait("Search in files");
     app.send("let needle\r");
-    app.wait("1 lines");
+    app.wait("1 line in");
     app.send("\r");
     app.wait("Line 2/3");
     app.wait("Col 5");
     app.send(F10);
-    app.wait("1 lines");
+    app.wait("1 line in");
     app.send("\x1b");
-    app.wait_gone("1 lines");
+    app.wait_gone("1 line in");
     app.quit();
 }
 

@@ -187,9 +187,15 @@ impl App {
                 picker.push_items(new.iter().map(line_item).collect());
                 hits.extend(new);
                 let mut status = match (progress.done, hits.len()) {
-                    (true, 0) => format!("Nothing found in {} files", progress.files),
-                    (true, n) => format!("{n} lines in {} files. {SEARCH_KEYS}", progress.files),
-                    (false, n) => format!("{n} lines, {} files so far", progress.files),
+                    (true, 0) => format!("Nothing found in {}", count(progress.files, "file")),
+                    (true, n) => {
+                        let (lines, files) = (count(n, "line"), count(progress.files, "file"));
+                        format!("{lines} in {files}. {SEARCH_KEYS}")
+                    }
+                    (false, n) => {
+                        let (lines, files) = (count(n, "line"), count(progress.files, "file"));
+                        format!("{lines}, {files} so far")
+                    }
                 };
                 if progress.truncated {
                     status = format!("Stopped at {} lines. {SEARCH_KEYS}", hits.len());
@@ -344,6 +350,10 @@ impl App {
             self.visit(self.active);
         }
     }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn quickfix(root: &Path, hits: &[LineHit]) -> Vec<QuickfixItem> {
