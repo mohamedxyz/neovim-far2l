@@ -1513,3 +1513,81 @@ fn a_slow_git_does_not_freeze_comparing() {
     assert!(app.text().contains("5Copy"), "{}", app.text());
     app.quit();
 }
+
+/// Move a.txt from the left panel to the right one.
+fn move_a_across(app: &mut App) {
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(F6);
+    app.wait("Rename or move \"a.txt\"");
+    app.send("\r");
+    let there = app.path("right/a.txt");
+    app.until("the move", || there.exists());
+    app.wait_job();
+}
+
+fn undo(app: &mut App) {
+    app.send(CTRL_Z);
+    app.wait("Undo");
+    app.send("\r");
+}
+
+#[test]
+fn undo_leaves_alone_what_is_not_what_was_moved() {
+    let mut app = App::start(&[]);
+    move_a_across(&mut app);
+    // Another file now has its name.
+    let there = app.path("right/a.txt");
+    fs::write(app.path("other"), "someone else's").unwrap();
+    fs::rename(app.path("other"), &there).unwrap();
+    undo(&mut app);
+    app.wait("not what was moved");
+    app.send("\r");
+    app.wait_gone("not what was moved");
+    assert_eq!(fs::read(&there).unwrap(), b"someone else's");
+    assert!(!app.path("left/a.txt").exists());
+    app.quit();
+}
+
+#[test]
+fn an_undo_that_fails_can_be_tried_again() {
+    let mut app = App::start(&[]);
+    move_a_across(&mut app);
+    let (here, there) = (app.path("left/a.txt"), app.path("right/a.txt"));
+    // In the way.
+    fs::write(&here, "new").unwrap();
+    undo(&mut app);
+    app.wait("already exists");
+    app.send("s");
+    app.wait_gone("already exists");
+    app.wait_job();
+    fs::remove_file(&here).unwrap();
+    undo(&mut app);
+    app.until("the way back", || here.exists() && !there.exists());
+    app.wait_job();
+
+    // The same for a rename.
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(SHIFT_F6);
+    app.wait_gone("5Copy");
+    app.wait("a.txt");
+    app.send(":%s/^a/c/\r");
+    app.wait("c.txt");
+    app.send(F2);
+    app.send(F10);
+    app.wait("Rename 1");
+    app.send("\r");
+    let renamed = app.path("left/c.txt");
+    app.until("the new name", || renamed.exists());
+    app.wait_gone("Rename 1");
+    fs::write(&here, "new").unwrap();
+    undo(&mut app);
+    app.wait("Cannot rename");
+    app.send("\r");
+    app.wait_gone("Cannot rename");
+    fs::remove_file(&here).unwrap();
+    undo(&mut app);
+    app.until("the old name", || here.exists() && !renamed.exists());
+    app.quit();
+}

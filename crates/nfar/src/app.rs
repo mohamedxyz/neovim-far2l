@@ -204,6 +204,8 @@ pub struct App {
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
     steps: Vec<undo::Step>,
+    /// What the jobs that take something back have set out to restore.
+    undoing: VecDeque<Vec<undo::Moved>>,
     /// How many steps there have ever been.
     stepped: u64,
     shell: Option<Shell>,
@@ -273,6 +275,7 @@ impl App {
             storing: Vec::new(),
             lent: Vec::new(),
             steps: Vec::new(),
+            undoing: VecDeque::new(),
             stepped: 0,
             shell: None,
             command_started: None,
@@ -1351,8 +1354,10 @@ impl App {
             }
             JobEvent::Done { cancelled, moved, .. } => {
                 let done = self.job.take();
-                if !moved.is_empty() && done.as_ref().is_some_and(|job| !job.takes_back) {
-                    self.done(undo::Step::Moved(moved));
+                if done.as_ref().is_some_and(|job| job.takes_back) {
+                    self.undone(&moved);
+                } else if !moved.is_empty() {
+                    self.done(undo::Step::moved(moved));
                 }
                 if let Some(job) = done.filter(|_| !cancelled) {
                     self.unselect(&job.sources);

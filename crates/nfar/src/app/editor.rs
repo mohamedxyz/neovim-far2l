@@ -426,7 +426,7 @@ impl App {
 
     pub(super) fn rename_many(&mut self, dir: PathBuf, renames: Renames) {
         if self.apply_renames(&dir, &renames) {
-            self.done(undo::Step::Renamed(dir, renames));
+            self.done(undo::Step::renamed(dir, renames));
         }
     }
 
