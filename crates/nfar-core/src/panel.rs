@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -76,6 +76,17 @@ impl ViewMode {
     }
 }
 
+/// The state of a file in Git, or for a folder, the first of these found in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Mark {
+    Conflict,
+    /// Differs from what is staged.
+    Modified,
+    /// Changed, and all of it is staged.
+    Staged,
+    Untracked,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PanelState {
     pub dir: PathBuf,
@@ -88,6 +99,10 @@ pub struct PanelState {
     pub reverse: bool,
     pub view: ViewMode,
     pub show_hidden: bool,
+    /// What Git says about entries, by name. Those without a word are unchanged.
+    pub marks: HashMap<OsString, Mark>,
+    /// Shown in the bottom border, such as the Git branch.
+    pub note: String,
 }
 
 impl PanelState {

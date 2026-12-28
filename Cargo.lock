@@ -964,6 +964,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfar-git"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nfar-core",
+ "tempfile",
+]
+
+[[package]]
 name = "nfar-nvim"
 version = "0.1.0"
 dependencies = [

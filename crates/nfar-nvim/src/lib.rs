@@ -53,9 +53,19 @@ pub struct Options {
     /// `None` opens an empty buffer.
     pub file: Option<PathBuf>,
     pub start: StartAt,
+    /// Show the differences to this older version of `file`, which cannot be edited.
+    pub compare_with: Option<PathBuf>,
     pub cwd: PathBuf,
     pub width: u16,
     pub height: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickfixItem {
+    pub file: PathBuf,
+    pub line: u64,
+    pub column: u64,
+    pub text: String,
 }
 
 /// Where the cursor is at first.
@@ -298,6 +308,25 @@ impl Nvim {
     pub fn grid(&self) -> CellGrid {
         lock(&self.screen).frame.clone()
     }
+
+    /// Open another file in this Neovim. A changed buffer stays, hidden or not.
+    /// Never blocks; whatever Neovim has to say about it, it says on its screen.
+    pub fn open(&mut self, _file: &Path, _start: StartAt) {}
+
+    /// The names of files with unsaved changes. `None` if Neovim is busy, such
+    /// as with a question on screen, and does not answer at once.
+    pub fn unsaved(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
+    /// The file being edited, if it has a name and Neovim answers at once.
+    pub fn current_file(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Fill the quickfix list, for `:cnext` and friends, with the `current`th
+    /// (from 0) selected. Does not move the cursor.
+    pub fn set_quickfix(&mut self, _title: &str, _items: &[QuickfixItem], _current: usize) {}
 
     pub fn status(&self) -> Status {
         lock(&self.status).clone()

@@ -778,6 +778,7 @@ impl App {
             Command::SearchText => self.ask_search(),
             Command::Folders => self.show_folders(side),
             Command::Bookmark => self.toggle_bookmark(),
+            Command::Changes | Command::Diff | Command::BulkRename | Command::SwitchEditor => {}
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
                 let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
@@ -1323,6 +1324,7 @@ impl App {
                 view_only,
                 file: Some(path.clone()),
                 start,
+                compare_with: None,
                 cwd: self.panel().dir.clone(),
                 width,
                 height: if far_keys { body } else { self.size.height.max(1) },

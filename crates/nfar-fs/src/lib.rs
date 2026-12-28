@@ -4,6 +4,7 @@ mod job;
 mod list;
 mod mask;
 mod open;
+mod rename;
 mod sort;
 mod sys;
 mod watch;
@@ -16,6 +17,7 @@ pub use job::{JobHandle, start};
 pub use list::read_dir;
 pub use mask::matches_mask;
 pub use open::{OpensAs, open_with_system, opens_as};
+pub use rename::{Renames, plan_renames, rename_many};
 pub use sort::sort;
 pub use watch::Watcher;
 

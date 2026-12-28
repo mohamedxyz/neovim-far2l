@@ -77,6 +77,7 @@ impl Sandbox {
             view_only: false,
             file,
             start: nfar_nvim::StartAt::Top,
+            compare_with: None,
             cwd: self.work(),
             width: 80,
             height: 24,

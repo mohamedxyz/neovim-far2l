@@ -1,0 +1,13 @@
+[package]
+name = "nfar-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

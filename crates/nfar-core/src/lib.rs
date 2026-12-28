@@ -9,7 +9,7 @@ pub mod text;
 pub use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 pub use grid::{CellGrid, CursorShape, GridCell, Rgb};
 pub use job::{ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress};
-pub use panel::{FileEntry, FileKind, PanelState, SortMode, ViewMode};
+pub use panel::{FileEntry, FileKind, Mark, PanelState, SortMode, ViewMode};
 pub use pick::PickItem;
 
 /// Everything the panels screen can ask the application to do.
@@ -55,6 +55,14 @@ pub enum Command {
     SearchText,
     /// Bookmarked, recent and frequent folders.
     Folders,
+    /// The files Git sees as changed.
+    Changes,
+    /// Compare the file with the last commit, in Neovim.
+    Diff,
+    /// Edit the names of the selected files as text.
+    BulkRename,
+    /// Go back to the editor that was left open, or from it to the panels.
+    SwitchEditor,
     /// Bookmark the panel's folder, or remove its bookmark.
     Bookmark,
     GoRoot,
