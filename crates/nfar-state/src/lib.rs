@@ -1,8 +1,18 @@
 //! What nfar remembers between runs, and leaving in the panel's folder.
 
+mod data;
+mod disk;
+mod json;
+mod places;
+mod shell;
+
 use anyhow::Result;
+use data::{Change, Data};
 use nfar_core::{SortMode, ViewMode};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use shell::shell_init;
 
 /// How a panel was left.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -28,55 +38,105 @@ pub struct Place {
 /// Several nfars may run at once: `save` adds what this one did to what is on
 /// the disk by then, rather than replacing it.
 #[derive(Debug, Default)]
-pub struct State {}
+pub struct State {
+    file: PathBuf,
+    /// What was on the disk, with our own changes applied.
+    data: Data,
+    /// What we did since the last save, to do again to what is on the disk then.
+    log: Vec<Change>,
+    panels_changed: bool,
+    last_visit: Option<PathBuf>,
+}
 
 impl State {
     /// Read `file`. Missing is empty. Unreadable or damaged is empty too, and
     /// `save` must then keep the damaged file under another name.
-    pub fn load(_file: &Path) -> Self {
-        State {}
+    pub fn load(file: &Path) -> Self {
+        State { file: file.to_path_buf(), data: disk::load(file), ..State::default() }
     }
 
     /// Write atomically, readable by the user alone, creating folders as needed.
     pub fn save(&mut self) -> Result<()> {
+        if self.log.is_empty() && !self.panels_changed {
+            return Ok(());
+        }
+        let panels = self.data.panels.as_ref().filter(|_| self.panels_changed);
+        self.data = disk::save(&self.file, &self.data, &self.log, panels)?;
+        self.log.clear();
+        self.panels_changed = false;
         Ok(())
     }
 
     /// Left and right, as they were last saved.
     pub fn panels(&self) -> Option<[PanelMemory; 2]> {
-        None
+        self.data.panels.clone()
     }
 
-    pub fn set_panels(&mut self, _panels: [PanelMemory; 2]) {}
+    pub fn set_panels(&mut self, panels: [PanelMemory; 2]) {
+        self.data.panels = Some(panels);
+        self.panels_changed = true;
+    }
 
     /// Command lines, oldest first, without repeats, at most 1000.
     pub fn commands(&self) -> Vec<String> {
-        Vec::new()
+        self.data.commands.clone()
     }
 
-    pub fn add_command(&mut self, _line: &str) {}
+    pub fn add_command(&mut self, line: &str) {
+        // A leading space asks for the line not to be remembered, as in shells.
+        if line.starts_with(' ') || line.trim().is_empty() {
+            return;
+        }
+        self.change(Change::Command(line.to_owned()));
+    }
 
     /// The user has gone to this folder.
-    pub fn visit(&mut self, _dir: &Path) {}
+    pub fn visit(&mut self, dir: &Path) {
+        self.visit_at(dir, now());
+    }
+
+    fn visit_at(&mut self, dir: &Path, time: u64) {
+        if dir.as_os_str().is_empty() || self.last_visit.as_deref() == Some(dir) {
+            return;
+        }
+        self.last_visit = Some(dir.to_path_buf());
+        self.change(Change::Visit(dir.to_path_buf(), time));
+    }
 
     /// Returns whether it is a bookmark now.
-    pub fn toggle_bookmark(&mut self, _dir: &Path) -> bool {
-        false
+    pub fn toggle_bookmark(&mut self, dir: &Path) -> bool {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        let add = !self.data.bookmarks.iter().any(|b| b == dir);
+        self.change(Change::Bookmark(dir.to_path_buf(), add));
+        add
     }
 
     /// Forget a folder: bookmark, visits and all.
-    pub fn forget(&mut self, _dir: &Path) {}
+    pub fn forget(&mut self, dir: &Path) {
+        if self.last_visit.as_deref() == Some(dir) {
+            self.last_visit = None;
+        }
+        self.change(Change::Forget(dir.to_path_buf()));
+    }
 
     /// Folders matching every word of `query` (any case), bookmarks first, then by a
     /// mix of how often and how recently they were visited. Touches no disk.
-    pub fn places(&self, _query: &str) -> Vec<Place> {
-        Vec::new()
+    pub fn places(&self, query: &str) -> Vec<Place> {
+        places::find(&self.data, query, now())
+    }
+
+    fn change(&mut self, change: Change) {
+        self.data.apply(&change);
+        self.log.push(change);
     }
 }
 
-/// The function `nf` for `bash`, `zsh`, `fish` or `powershell`: it runs nfar
-/// with `--cd-file FILE` and then goes to the folder named there. `None` for
-/// a shell we don't know.
-pub fn shell_init(_shell: &str) -> Option<&'static str> {
-    None
+/// Seconds since 1970; a clock set before that counts as 1970.
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+#[cfg(test)]
+mod tests;
