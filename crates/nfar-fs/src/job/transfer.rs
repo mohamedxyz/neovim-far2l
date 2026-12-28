@@ -1,7 +1,8 @@
 //! Copy and move.
 //!
 //! Data goes into a temporary file beside the target and is renamed into place
-//! only when complete. A target the user did not agree to replace is published
+//! only when complete. It is forced to the disk first if anything is lost with it
+//! otherwise: a moved source or a replaced target. A target the user did not agree to replace is published
 //! with a rename that cannot replace anything.
 
 use super::remove::children;
@@ -274,7 +275,7 @@ impl Job {
                     _ => CopyError::Target(e),
                 })
             }),
-            Kind::File => self.copy_data(source, target, meta.len()),
+            Kind::File => self.copy_data(source, target, meta.len(), mv || overwrite.is_some()),
             _ => return Err(refuse(source, sys::SPECIAL_REFUSAL)),
         }
         .map_err(|e| match e {
@@ -320,10 +321,16 @@ impl Job {
     }
 
     /// Copy a regular file into a new temporary file beside `target`.
-    fn copy_data(&mut self, source: &Path, target: &Path, size: u64) -> Result<Temp, CopyError> {
+    fn copy_data(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        size: u64,
+        flush: bool,
+    ) -> Result<Temp, CopyError> {
         let start = self.progress.bytes_done;
         let result = Temp::create(target, |temp| {
-            sys::copy_file(source, temp, &mut |written| {
+            sys::copy_file(source, temp, flush, &mut |written| {
                 self.progress.file_done = written;
                 self.progress.bytes_done = start + written;
                 self.tick();

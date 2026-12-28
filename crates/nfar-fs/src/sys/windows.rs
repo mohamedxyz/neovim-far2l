@@ -13,6 +13,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::{
@@ -29,6 +30,40 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, PROGRESS_CANCEL,
     PROGRESS_CONTINUE, SetFileAttributesW,
 };
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// The execute bits are only ever set by extension here.
+pub fn is_program(_: &OsStr, _: &[u8]) -> bool {
+    true
+}
+
+pub fn detach(_: &mut Command) {}
+
+pub fn open_with_system(path: &Path) -> io::Result<()> {
+    // The shell does not take verbatim paths, so this is the path as shown.
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (file, dir) = (wide(path.as_os_str()), path.parent().map(|d| wide(d.as_os_str())));
+    let dir = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+    // SAFETY: NUL-terminated strings that live across the calls. Some handlers
+    // need COM, which is set up and torn down on this very thread.
+    let code = unsafe {
+        let com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let null = std::ptr::null();
+        let code =
+            ShellExecuteW(std::ptr::null_mut(), null, file.as_ptr(), null, dir, SW_SHOWNORMAL);
+        if com >= 0 {
+            CoUninitialize();
+        }
+        code as isize
+    };
+    match code {
+        33.. => Ok(()),
+        31 => Err(io::Error::new(ErrorKind::NotFound, "no application is set for this file type")),
+        _ => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
 
 /// Names ignore case, so two different sources can name one target.
 pub const CASE_COLLISION_GUARD: bool = true;
@@ -466,6 +501,7 @@ unsafe extern "system" fn report(
 pub fn copy_file(
     source: &Path,
     temp: &Path,
+    flushed: bool,
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), CopyError> {
     use CopyError::{Cancelled, Exists, Source, Target};
@@ -505,7 +541,9 @@ pub fn copy_file(
     {
         return Err(Source(io::Error::other("source changed while being copied")));
     }
-    flush(temp, copy.file_attributes()).map_err(Target)?;
+    if flushed {
+        flush(temp, copy.file_attributes()).map_err(Target)?;
+    }
     // The copy carries these over itself; make sure, without failing if not.
     let _ = set_mtime(temp, &before);
     let _ = set_attributes(temp, before.file_attributes() & KEPT_ATTRIBUTES);

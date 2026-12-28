@@ -6,9 +6,12 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Whether a job must not overwrite what it has itself just written. Mac disks
 /// usually ignore case, so two different sources can name one target.
@@ -56,6 +59,42 @@ pub fn drives() -> Vec<PathBuf> {
 /// The form of a path that file operations are given.
 pub fn absolute(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+/// Whether a file with the execute bit, starting with `head`, can really be run.
+pub fn is_program(name: &OsStr, head: &[u8]) -> bool {
+    let magic = |m: &[u8]| head.starts_with(m);
+    let mac = || {
+        [[0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xca, 0xfe, 0xba, 0xbe]]
+            .iter()
+            .any(|m| magic(m))
+    };
+    // WSL runs Windows programs.
+    let windows = || magic(b"MZ") && name.as_bytes().to_ascii_lowercase().ends_with(b".exe");
+    magic(b"#!") || if cfg!(target_os = "macos") { mac() } else { magic(b"\x7fELF") || windows() }
+}
+
+/// Keep the terminal's signals, such as the hangup when it closes, away.
+pub fn detach(command: &mut Command) {
+    command.process_group(0);
+}
+
+pub fn open_with_system(path: &Path) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        return crate::open::run(Command::new("open").arg(path));
+    }
+    // Without a desktop, `xdg-open` may start a text browser on our terminal.
+    let desktop = ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+    let programs: &[&str] = if desktop { &["wslview", "xdg-open"] } else { &["wslview"] };
+    for program in programs {
+        match crate::open::run(Command::new(program).arg(path)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            other => return other,
+        }
+    }
+    Err(io::Error::new(ErrorKind::NotFound, "no desktop to open it with"))
 }
 
 /// The form of a path that the application is given.
@@ -161,11 +200,13 @@ pub fn replace(from: &Path, to: &Path, _force: bool) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// Copy a regular file, with its mode and time, to the new file `temp`.
+/// Copy a regular file, with its mode and time, to the new file `temp`. With
+/// `flush` it is safely on the disk afterwards, which is slow for small files.
 /// `progress` gets the bytes written so far and answers whether to go on.
 pub fn copy_file(
     source: &Path,
     temp: &Path,
+    flush: bool,
     progress: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), CopyError> {
     use CopyError::{Cancelled, Source, Target};
@@ -210,7 +251,18 @@ pub fn copy_file(
     if let Ok(time) = meta.modified() {
         let _ = output.set_modified(time);
     }
-    output.sync_all().map_err(Target)
+    if flush {
+        output.sync_all().map_err(Target)?;
+    }
+    // Network drives and quotas may only report a failed write here.
+    // SAFETY: the descriptor is ours, and given up.
+    match unsafe { libc::close(output.into_raw_fd()) } {
+        0 => Ok(()),
+        _ => match io::Error::last_os_error() {
+            e if e.kind() == ErrorKind::Interrupted => Ok(()),
+            e => Err(Target(e)),
+        },
+    }
 }
 
 /// The source's permission bits, minus set-id bits that would now mean
@@ -439,6 +491,18 @@ mod tests {
         // The link itself is fair game; with a slash it still means the link.
         assert!(!is_protected(&link));
         assert_eq!(source_path(format!("{}//", link.display()).into()), link);
+    }
+
+    #[test]
+    fn programs_are_told_by_content() {
+        let is = |name: &str, head: &[u8]| is_program(OsStr::new(name), head);
+        assert!(is("run", b"#!/bin/sh\n"));
+        assert!(!is("README.md", b"# Notes\n") && !is("empty", b""));
+        let own = fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(is("test", &own[..64]));
+        if !cfg!(target_os = "macos") {
+            assert!(is("a.EXE", b"MZ\x90") && !is("mz.txt", b"MZ"));
+        }
     }
 
     #[test]
