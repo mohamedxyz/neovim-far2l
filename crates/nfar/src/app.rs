@@ -1,3 +1,5 @@
+mod find;
+
 use crate::color::Depth;
 use crate::config::{Config, expand_home, home, normalize};
 use crate::keys::{self, Keymap};
@@ -15,18 +17,19 @@ use nfar_core::{
     PanelState, Progress, Side, text::display_name,
 };
 use nfar_fs::{JobHandle, OpensAs, Watcher};
-use nfar_nvim::{Nvim, NvimConfig, Status};
+use nfar_nvim::{Nvim, NvimConfig, StartAt, Status};
+use nfar_state::{PanelMemory, State};
 use nfar_term::Shell;
 use nfar_ui::{
-    Dialog, DialogResult, InputLine, ListMenu, ListResult, MenuResult, ScreenView, TopMenu,
-    draw_grid, draw_screen, keybar, panel, screen::panel_areas,
+    Dialog, DialogResult, Form, FormResult, InputLine, ListMenu, ListResult, MenuResult, Picker,
+    ScreenView, TopMenu, draw_grid, draw_screen, keybar, panel, screen::panel_areas,
 };
 use ratatui::{
     DefaultTerminal,
     layout::{Position, Rect, Size},
 };
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -36,6 +39,10 @@ use std::time::{Duration, Instant};
 const BIG_FILE: u64 = 64 << 20;
 /// How long quitting waits for a cancelled job to tidy up after itself.
 const JOB_GRACE: Duration = Duration::from_secs(5);
+/// A folder one stays in this long counts as visited, even without doing anything.
+const STAY: Duration = Duration::from_secs(3);
+/// How often what is remembered goes to the disk, in case nfar is killed.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 enum AppEvent {
@@ -45,6 +52,8 @@ enum AppEvent {
     Changed(PathBuf),
     /// The desktop could not open something.
     OpenFailed(PathBuf, String),
+    /// A search has something new.
+    Found,
     /// Neovim or the shell has something new to show.
     Wake,
 }
@@ -90,6 +99,8 @@ enum Overlay {
     Menu(TopMenu),
     UserMenu(ListMenu),
     Drives(ListMenu, Side, Vec<PathBuf>),
+    Search(Box<Form>),
+    Picker(Box<Picker>, find::Pick),
 }
 
 /// What a dialog or menu made of a key or mouse event.
@@ -97,6 +108,7 @@ enum Outcome {
     Dialog(DialogResult),
     Menu(MenuResult),
     List(ListResult),
+    Form(FormResult),
 }
 
 struct Job {
@@ -129,6 +141,13 @@ pub struct App {
     active: Side,
     command_line: InputLine,
     history: Vec<String>,
+    state: State,
+    saved: Instant,
+    /// When each panel came to its folder.
+    arrived: [Instant; 2],
+    search_form: find::SearchForm,
+    /// Search results waiting behind the editor they opened.
+    results: Option<(Box<Picker>, find::Pick)>,
     history_pos: usize,
     overlay: Option<Overlay>,
     job: Option<Job>,
@@ -166,12 +185,9 @@ impl App {
             let _ = tx.send(AppEvent::Changed(dir.to_owned()));
         })
         .ok();
-        let new_panel = |dir: &PathBuf| PanelState {
-            dir: dir.clone(),
-            show_hidden: config.show_hidden,
-            ..Default::default()
-        };
-        let panels = [new_panel(&config.dirs[0]), new_panel(&config.dirs[1])];
+        let state = config.state_file.as_deref().map(State::load).unwrap_or_default();
+        let panels = first_panels(&config, state.panels());
+        let history = state.commands();
         let mut app = App {
             size,
             depth: Depth::detect(),
@@ -179,8 +195,13 @@ impl App {
             visible: [true; 2],
             active: Side::Left,
             command_line: InputLine::default(),
-            history: Vec::new(),
-            history_pos: 0,
+            history_pos: history.len(),
+            history,
+            state,
+            saved: Instant::now(),
+            arrived: [Instant::now(); 2],
+            search_form: Default::default(),
+            results: None,
             overlay: None,
             job: None,
             queue: VecDeque::new(),
@@ -202,7 +223,8 @@ impl App {
         Ok(app)
     }
 
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    /// Until the user quits. Returns what should be said once the terminal is back.
+    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
         while !self.quit {
             self.poll_children();
             self.ask_job_question();
@@ -211,7 +233,13 @@ impl App {
             let wait = if self.command_started.is_some() { 50 } else { 1000 };
             match self.inbox.recv_timeout(Duration::from_millis(wait)) {
                 Ok(event) => self.handle(event),
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.saved.elapsed() > SAVE_EVERY {
+                        // Tried again later, and reported at the end.
+                        let _ = self.remember();
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             // Take what has piled up before drawing, but never starve the screen.
@@ -224,7 +252,47 @@ impl App {
             }
         }
         self.stop_jobs();
-        Ok(())
+        let mut trouble = self.remember().err().map(|e| format!("cannot save the history: {e:#}"));
+        if let Some(file) = &self.config.cd_file {
+            let dir = self.panel().dir.as_os_str().as_encoded_bytes();
+            if let Err(e) = std::fs::write(file, dir) {
+                trouble = Some(format!("cannot write {}: {e}", file.display()));
+            }
+        }
+        Ok(trouble)
+    }
+
+    /// Save folders, bookmarks and commands for the next run.
+    fn remember(&mut self) -> Result<()> {
+        self.saved = Instant::now();
+        for side in [Side::Left, Side::Right] {
+            self.visit_if_stayed(side);
+        }
+        // Picking a file for another program is a visit, not a session.
+        if self.config.choose.is_none() {
+            let panels = self.panels.each_ref().map(|p| PanelMemory {
+                dir: p.dir.clone(),
+                sort: p.sort,
+                reverse: p.reverse,
+                view: p.view,
+            });
+            if self.state.panels().as_ref() != Some(&panels) {
+                self.state.set_panels(panels);
+            }
+        }
+        if self.config.state_file.is_some() { self.state.save() } else { Ok(()) }
+    }
+
+    /// Something was done in this panel's folder.
+    fn visit(&mut self, side: Side) {
+        self.state.visit(&self.panels[side.index()].dir);
+        self.arrived[side.index()] = Instant::now();
+    }
+
+    fn visit_if_stayed(&mut self, side: Side) {
+        if self.arrived[side.index()].elapsed() > STAY {
+            self.visit(side);
+        }
     }
 
     /// Cancel what is running and let it remove its unfinished copy.
@@ -255,6 +323,7 @@ impl App {
             AppEvent::Input(Event::Resize(width, height)) => self.resize(Size { width, height }),
             AppEvent::Input(_) | AppEvent::Wake => {}
             AppEvent::InputClosed => self.quit = true,
+            AppEvent::Found => self.refresh_picker(),
             AppEvent::Job(event) => self.job_event(event),
             AppEvent::OpenFailed(path, why) => {
                 let name = path.file_name().map(display_name).unwrap_or_default();
@@ -342,6 +411,14 @@ impl App {
                 (Some(Overlay::UserMenu(menu) | Overlay::Drives(menu, ..)), _) => {
                     menu.draw(area, buf);
                     cursor = None;
+                }
+                (Some(Overlay::Search(form)), _) => {
+                    cursor = form.draw(area, buf);
+                    shape = CursorShape::Bar;
+                }
+                (Some(Overlay::Picker(picker, _)), _) => {
+                    cursor = picker.draw(area, buf);
+                    shape = CursorShape::Bar;
                 }
                 (None, Some(job)) if !job.background => cursor = job.dialog.draw(area, buf),
                 (None, _) => {}
@@ -466,14 +543,23 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: KeyEvent) {
+        if matches!(self.overlay, Some(Overlay::Picker(..))) {
+            return self.picker_key(key);
+        }
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.key(key)),
             Overlay::Menu(menu) => Outcome::Menu(menu.key(key)),
             Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => Outcome::List(menu.key(key)),
+            Overlay::Search(form) => Outcome::Form(form.key(key)),
+            // Handled above; it needs the rest of the app.
+            Overlay::Picker(..) => Outcome::List(ListResult::Open),
         });
     }
 
     fn overlay_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(self.overlay, Some(Overlay::Picker(..))) {
+            return self.picker_mouse(mouse);
+        }
         let area = self.area();
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.mouse(area, mouse)),
@@ -481,6 +567,8 @@ impl App {
             Overlay::UserMenu(menu) | Overlay::Drives(menu, ..) => {
                 Outcome::List(menu.mouse(area, mouse))
             }
+            Overlay::Search(form) => Outcome::Form(form.mouse(area, mouse)),
+            Overlay::Picker(..) => Outcome::List(ListResult::Open),
         });
     }
 
@@ -491,13 +579,15 @@ impl App {
             (
                 Outcome::Dialog(DialogResult::Open)
                 | Outcome::Menu(MenuResult::Open)
-                | Outcome::List(ListResult::Open),
+                | Outcome::List(ListResult::Open)
+                | Outcome::Form(FormResult::Open),
                 overlay,
             ) => self.overlay = Some(overlay),
             (Outcome::Dialog(DialogResult::Button(index, text)), Overlay::Dialog(_, ask)) => {
                 self.answer(ask, Some((index, text)));
             }
             (Outcome::Dialog(_), Overlay::Dialog(_, ask)) => self.answer(ask, None),
+            (Outcome::Form(result), Overlay::Search(form)) => self.search_answered(&form, &result),
             (Outcome::Menu(MenuResult::Chosen(command, side)), _) => self.command(command, side),
             (Outcome::List(ListResult::Chosen(index)), Overlay::Drives(_, side, drives)) => {
                 if let Some(drive) = drives.into_iter().nth(index) {
@@ -512,6 +602,8 @@ impl App {
     fn paste(&mut self, text: &str) {
         match &mut self.overlay {
             Some(Overlay::Dialog(dialog, _)) => dialog.paste(text),
+            Some(Overlay::Search(form)) => form.paste(text),
+            Some(Overlay::Picker(..)) => self.picker_paste(text),
             Some(_) => {}
             None if self.job.as_ref().is_some_and(|j| !j.background) => {}
             None => {
@@ -682,7 +774,10 @@ impl App {
                 }
             }
             Command::ChangeDrive => self.choose_drive(side),
-            Command::FindFile | Command::SearchText | Command::Folders | Command::Bookmark => {}
+            Command::FindFile => self.find_file(),
+            Command::SearchText => self.ask_search(),
+            Command::Folders => self.show_folders(side),
+            Command::Bookmark => self.toggle_bookmark(),
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
                 let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
@@ -1083,6 +1178,9 @@ impl App {
             Err(e) => return self.error("Cannot open the folder", format!("{e:#}")),
         };
         nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
+        self.visit_if_stayed(side);
+        self.arrived[side.index()] = Instant::now();
+        let panel = &mut self.panels[side.index()];
         let came_from = panel.dir.strip_prefix(&dir).ok().and_then(|p| p.iter().next());
         let came_from: OsString = came_from.unwrap_or_default().to_owned();
         panel.dir = dir;
@@ -1187,7 +1285,7 @@ impl App {
         if let Some(file) = self.config.choose.clone().filter(|_| !view_only) {
             return self.choose(&file, &[path]);
         }
-        self.start_editor(path, view_only, None);
+        self.start_editor(path, view_only, StartAt::Top, None);
     }
 
     /// The shell's output in the viewer, to search it and copy from it.
@@ -1199,7 +1297,10 @@ impl App {
         // Readable by us alone: output can hold secrets.
         let file = tempfile::Builder::new().prefix("nfar-shell-").suffix(".txt").tempfile();
         match file.and_then(|mut f| f.write_all(text.as_bytes()).map(|()| f.into_temp_path())) {
-            Ok(temporary) => self.start_editor(temporary.to_path_buf(), true, Some(temporary)),
+            Ok(temporary) => {
+                let path = temporary.to_path_buf();
+                self.start_editor(path, true, StartAt::End, Some(temporary));
+            }
             Err(e) => self.error("Cannot save the output", e),
         }
     }
@@ -1208,6 +1309,7 @@ impl App {
         &mut self,
         path: PathBuf,
         view_only: bool,
+        start: StartAt,
         temporary: Option<tempfile::TempPath>,
     ) {
         let far_keys = self.config.far_keys || self.config.nvim_config == NvimConfig::Bundled;
@@ -1220,7 +1322,7 @@ impl App {
                 far_keys,
                 view_only,
                 file: Some(path.clone()),
-                at_end: temporary.is_some(),
+                start,
                 cwd: self.panel().dir.clone(),
                 width,
                 height: if far_keys { body } else { self.size.height.max(1) },
@@ -1231,6 +1333,7 @@ impl App {
         );
         match nvim {
             Ok(nvim) => {
+                self.visit(self.active);
                 self.editor = Some(Editor {
                     nvim,
                     file: Some(path),
@@ -1257,6 +1360,9 @@ impl App {
             {
                 let rows = self.rows(self.active);
                 self.panels[self.active.index()].cursor_to(name, rows);
+            }
+            if let Some((picker, pick)) = self.results.take() {
+                self.overlay = Some(Overlay::Picker(picker, pick));
             }
             if let Status::Failed(message) = status {
                 self.error("Neovim stopped", message);
@@ -1342,6 +1448,8 @@ impl App {
     }
 
     fn run_command_line(&mut self) {
+        // As in a shell, a space in front keeps a line out of the history.
+        let private = self.command_line.text().starts_with(' ');
         let line = self.command_line.text().trim().to_owned();
         self.command_line.clear();
         if line.is_empty() {
@@ -1349,6 +1457,9 @@ impl App {
         }
         if self.history.last() != Some(&line) {
             self.history.push(line.clone());
+            if !private {
+                self.state.add_command(&line);
+            }
         }
         self.history_pos = self.history.len();
         match cd_target(&line) {
@@ -1363,6 +1474,7 @@ impl App {
 
     fn run_line(&mut self, line: &str) {
         let dir = self.panel().dir.clone();
+        self.visit(self.active);
         match self.ensure_shell() {
             // Typing into whatever is running would feed it the command as input.
             Ok(shell) if shell.is_busy() && !shell.is_starting() => {
@@ -1467,6 +1579,27 @@ fn sources(request: &JobRequest) -> &[PathBuf] {
     }
 }
 
+/// The folders asked for, or else where the user is and where they were.
+fn first_panels(config: &Config, last: Option<[PanelMemory; 2]>) -> [PanelState; 2] {
+    let at_home = home().is_some_and(|home| same_dir(&home, &config.cwd));
+    let asked = config.dirs.iter().any(Option::is_some) || config.choose.is_some();
+    let mut last = last.unwrap_or_default();
+    std::array::from_fn(|i| {
+        let was = std::mem::take(&mut last[i]);
+        // The left panel shows the current folder, unless that says nothing.
+        let back = !asked && (i == 1 || at_home) && was.dir.is_dir();
+        let or_else = if back { was.dir } else { config.cwd.clone() };
+        PanelState {
+            dir: config.dirs[i].clone().unwrap_or(or_else),
+            show_hidden: config.show_hidden,
+            sort: was.sort,
+            reverse: was.reverse,
+            view: was.view,
+            ..Default::default()
+        }
+    })
+}
+
 /// The shell reports real paths, while a panel may have come through a symlink.
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
@@ -1550,6 +1683,8 @@ F5 copy, F6 rename or move, F7 make a folder
 F8 to the trash, Shift+F8 delete for good
 Alt+F1 Alt+F2 change drive, left and right
 Tab other panel, Ins select, + - * select by mask
+Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
+Alt+F12 or Ctrl+G folders, Ctrl+D bookmark
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
 Shift+F2 shell output, Shift+PgUp scrolls it

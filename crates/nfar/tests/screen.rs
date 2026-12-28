@@ -1,6 +1,7 @@
 //! Drives the real binary in a pseudo-terminal, with real Neovim and a real shell.
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
@@ -33,7 +34,7 @@ struct App {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
-    root: TempDir,
+    root: Arc<TempDir>,
 }
 
 impl App {
@@ -50,14 +51,20 @@ impl App {
         fs::write(root.path().join("left/a.txt"), "alpha\n").unwrap();
         fs::write(root.path().join("left/b.txt"), "beta\n").unwrap();
         setup(root.path());
+        let dirs = [root.path().join("left"), root.path().join("right")];
+        let mut args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        args.extend(dirs.iter().map(|d| d.as_os_str()));
+        Self::launch(Arc::new(root), "", &args)
+    }
 
+    /// Start in the folder `cwd` of an `App` that has quit.
+    fn launch(root: Arc<TempDir>, cwd: &str, args: &[&OsStr]) -> Self {
         let pty = native_pty_system()
             .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
             .unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_nfar"));
         command.args(args);
-        command.args([root.path().join("left"), root.path().join("right")]);
-        command.cwd(root.path());
+        command.cwd(root.path().join(cwd));
         command.env("HOME", root.path().join("home"));
         for (name, dir) in [
             ("XDG_CONFIG_HOME", "home/.config"),
@@ -70,6 +77,7 @@ impl App {
         if cfg!(windows) {
             command.env("USERPROFILE", root.path().join("home"));
             command.env("APPDATA", root.path().join("home"));
+            command.env("LOCALAPPDATA", root.path().join("home"));
         } else {
             command.env("SHELL", "/bin/sh");
         }
@@ -144,7 +152,8 @@ impl App {
     }
 
     #[track_caller]
-    fn quit(mut self) {
+    /// Returns the folder with everything in it, to look at or start again in.
+    fn quit(mut self) -> Arc<TempDir> {
         self.send(F10);
         self.wait("Do you want to quit");
         self.send("\r");
@@ -152,7 +161,7 @@ impl App {
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success());
-                return;
+                return self.root.clone();
             }
             assert!(Instant::now() < deadline, "did not quit\n{}", self.text());
             std::thread::sleep(Duration::from_millis(10));
@@ -628,4 +637,165 @@ fn chooses_files_for_other_programs() {
     let list = fs::read_to_string(&list).unwrap();
     let names: Vec<_> = list.split_terminator('\0').map(PathBuf::from).collect();
     assert_eq!(names, [app.path("left/a.txt"), app.path("left/b.txt")]);
+}
+
+const CTRL_F: &str = "\x06";
+const CTRL_G: &str = "\x07";
+const CTRL_P: &str = "\x10";
+
+/// A small project below the left panel's folder.
+fn project(root: &Path) {
+    for (name, text) in [
+        ("src/deep/engine_room.rs", "fn main() {\n    let needle = 1;\n}\n"),
+        ("src/other.rs", "// needle in a comment\n// NEEDLE\n"),
+        ("built/engine_room.rs", "needle\n"),
+        (".gitignore", "/built\n"),
+    ] {
+        let path = root.join("left").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn finds_a_file_by_a_few_letters() {
+    let mut app = App::start_with(&[], project);
+    app.send(CTRL_P);
+    app.wait("Find a file");
+    // In one go, as people type.
+    app.send("enroom\r");
+    app.wait_gone("Find a file");
+    app.until("the folder", || left_title(&app).contains("deep"));
+    app.send(CTRL_P);
+    app.wait("Find a file");
+    app.send("nothinglikethis\r");
+    app.wait("nothinglikethis");
+    app.wait("0 of ");
+    app.send("\x1b");
+    app.wait_gone("Find a file");
+    // The cursor is on the file.
+    app.send(F4);
+    app.wait("let needle");
+    app.send(F10);
+    app.wait("5Copy");
+    app.quit();
+}
+
+#[test]
+fn searches_in_files_and_opens_at_the_line() {
+    let mut app = App::start_with(&[], project);
+    app.send(CTRL_F);
+    app.wait("Search in files");
+    app.send("needle\r");
+    app.wait("3 lines");
+    app.wait("let needle = 1;");
+    assert!(!app.text().contains("built"), "{}", app.text());
+    // Enter on every hit: the editor comes up, and the list is back afterwards.
+    app.send("\r");
+    app.wait("Line ");
+    app.wait("eedle");
+    app.send(F10);
+    app.wait("3 lines");
+    app.send("\t");
+    app.wait_gone("3 lines");
+    app.until("the folder", || left_title(&app).contains("src"));
+
+    // What was typed is still there; a bad expression is explained.
+    app.send(CTRL_F);
+    app.wait("needle");
+    app.send("(\x1br\r");
+    app.wait("Cannot search");
+    app.send("\r");
+    app.wait_gone("Cannot search");
+    app.quit();
+}
+
+#[test]
+fn search_puts_the_cursor_on_the_match() {
+    let mut app = App::start_with(&[], project);
+    app.send(CTRL_F);
+    app.wait("Search in files");
+    app.send("let needle\r");
+    app.wait("1 lines");
+    app.send("\r");
+    app.wait("Line 2/3");
+    app.wait("Col 5");
+    app.send(F10);
+    app.wait("1 lines");
+    app.send("\x1b");
+    app.wait_gone("1 lines");
+    app.quit();
+}
+
+#[test]
+fn remembers_folders_commands_and_sorting() {
+    let mut app = App::start_with(&[], |root| {
+        fs::create_dir_all(root.join("left/faraway/spot")).unwrap();
+    });
+    app.send("cd faraway/spot\r");
+    app.until("the folder", || left_title(&app).contains("spot"));
+    // Ctrl+D
+    app.send("\x04");
+    app.wait("Bookmarked:");
+    app.send("\r");
+    app.wait_gone("Bookmarked:");
+    app.send("echo remember-me\r");
+    app.wait_gone("║");
+    app.wait("║");
+    app.send("cd ..\r");
+    app.until("the parent", || !left_title(&app).contains("spot"));
+    // Ctrl+F5: by date
+    app.send("\x1b[15;5~");
+    let root = app.quit();
+
+    let mut app = App::launch(root, "left", &[]);
+    app.send("\x05");
+    app.wait("cd ..");
+    app.send("\x05");
+    app.wait("echo remember-me");
+    app.send("\x1b");
+    app.send(CTRL_G);
+    app.wait("Folders");
+    app.wait("bookmark");
+    app.send("spot\r");
+    app.wait_gone("Folders");
+    app.until("the bookmark", || left_title(&app).contains("spot"));
+    app.quit();
+}
+
+#[test]
+fn brings_back_the_panels_when_started_at_home() {
+    let mut app = App::start_with(&[], |root| {
+        fs::create_dir_all(root.join("left/one")).unwrap();
+        fs::create_dir_all(root.join("right/two")).unwrap();
+    });
+    app.send("cd one\r");
+    app.until("one", || left_title(&app).contains("one"));
+    app.send("\t");
+    app.send("cd two\r");
+    app.wait("two ═");
+    let root = app.quit();
+    let app = App::launch(root, "home", &[]);
+    app.wait("one ═");
+    app.wait("two ═");
+    let root = app.quit();
+    // Anywhere else, the left panel shows where one is.
+    let app = App::launch(root, "left", &[]);
+    app.until("the current folder", || left_title(&app).contains("left ═"));
+    app.wait("two ═");
+    app.quit();
+}
+
+#[test]
+fn leaves_word_of_the_last_folder() {
+    let place = TempDir::new().unwrap();
+    let file = place.path().join("cd");
+    let mut app = App::start_with(&["--cd-file", file.to_str().unwrap()], |root| {
+        fs::create_dir(root.join("left/sub")).unwrap();
+    });
+    app.send("cd sub\r");
+    app.until("the folder", || left_title(&app).contains("sub"));
+    let root = app.quit();
+    let sub = root.path().join("left/sub");
+    assert_eq!(fs::read_to_string(&file).unwrap(), sub.to_str().unwrap());
 }

@@ -8,7 +8,7 @@ type Key = (KeyModifiers, KeyCode);
 type Action = (Command, Option<Side>);
 
 /// Every name that may be bound, and what the bottom row calls it.
-const COMMANDS: [(&str, Action, &str); 38] = {
+const COMMANDS: [(&str, Action, &str); 42] = {
     use Command::*;
     const LEFT: Option<Side> = Some(Side::Left);
     const RIGHT: Option<Side> = Some(Side::Right);
@@ -51,11 +51,15 @@ const COMMANDS: [(&str, Action, &str); 38] = {
         ("go_root", (GoRoot, None), "Root"),
         ("go_home", (GoHome, None), "Home"),
         ("sync_other", (SyncOther, None), "Sync"),
+        ("find_file", (FindFile, None), "Find"),
+        ("search_text", (SearchText, None), "Search"),
+        ("folders", (Folders, None), "Foldrs"),
+        ("bookmark", (Bookmark, None), "Bookmk"),
     ]
 };
 
 /// Where a command has several keys, the one to show comes first.
-const DEFAULTS: [(&str, &str); 36] = [
+const DEFAULTS: [(&str, &str); 42] = [
     ("f1", "help"),
     ("f2", "user_menu"),
     ("f3", "view"),
@@ -93,6 +97,13 @@ const DEFAULTS: [(&str, &str); 36] = [
     // Terminals without the kitty protocol send Ctrl+\ as Ctrl+4.
     ("ctrl-4", "go_root"),
     ("ctrl-`", "go_home"),
+    ("ctrl-p", "find_file"),
+    // Some desktops keep the Alt keys for themselves.
+    ("alt-f7", "search_text"),
+    ("ctrl-f", "search_text"),
+    ("alt-f12", "folders"),
+    ("ctrl-g", "folders"),
+    ("ctrl-d", "bookmark"),
 ];
 
 const NAMED: [(&str, KeyCode); 15] = [
@@ -311,6 +322,7 @@ mod tests {
         assert_eq!(map.shown((Command::Quit, None)), "F11");
         let labels = map.labels().unwrap();
         assert_eq!((labels[4], labels[9], labels[10]), ("", "Quit", "Quit"));
+        assert_eq!(map.shown((Command::Folders, None)), "Alt-F12");
         let shown = map.menu_shortcuts();
         assert!(shown.contains(&(Command::Copy, None, "Ctrl-G".into())));
         assert!(!shown.iter().any(|(c, ..)| *c == Command::SelectGroup));

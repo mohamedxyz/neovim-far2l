@@ -19,8 +19,15 @@ Options:
       --choose <FILE>       Pick files for another program: instead of opening
                             them, write their paths to FILE, each ending in a
                             NUL character, and quit
+      --cd-file <FILE>      On quitting, write the folder of the active panel
+                            to FILE
+      --init <SHELL>        Print the function `nf` for bash, zsh, fish or
+                            powershell: nfar, and then cd to where you were
   -h, --help
   -V, --version
+
+Without folders, nfar opens the current one next to the last one of the right
+panel. Started from your home folder, it brings back both panels.
 
 Settings are read from ~/.config/nfar/config.toml, or on Windows from
 %APPDATA%\\nfar\\config.toml.
@@ -64,9 +71,15 @@ pub struct Config {
     pub opener: Option<PathBuf>,
     /// Write picked files here instead of opening them.
     pub choose: Option<PathBuf>,
+    /// Write the last folder here on quitting.
+    pub cd_file: Option<PathBuf>,
+    /// What is remembered between runs.
+    pub state_file: Option<PathBuf>,
     pub keys: Keymap,
     pub menu: Vec<MenuItem>,
-    pub dirs: [PathBuf; 2],
+    /// As asked for; the rest is up to what is remembered.
+    pub dirs: [Option<PathBuf>; 2],
+    pub cwd: PathBuf,
 }
 
 pub enum Start {
@@ -77,7 +90,7 @@ pub enum Start {
 pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
     let mut args = args;
     let (mut nvim_config, mut program, mut file, mut far_keys) = (None, None, None, false);
-    let mut choose = None;
+    let (mut choose, mut cd_file) = (None, None);
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut only_dirs = false;
     while let Some(arg) = args.next() {
@@ -93,6 +106,15 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
             Some("--nvim") => program = Some(value("--nvim")?),
             Some("--config") => file = Some(PathBuf::from(value("--config")?)),
             Some("--choose") => choose = Some(PathBuf::from(value("--choose")?)),
+            Some("--cd-file") => cd_file = Some(PathBuf::from(value("--cd-file")?)),
+            Some("--init") => {
+                let shell = value("--init")?;
+                let script = shell.to_str().and_then(nfar_state::shell_init);
+                return match script {
+                    Some(script) => Ok(Start::Print(script.into())),
+                    None => bail!("--init knows bash, zsh, fish and powershell"),
+                };
+            }
             Some("--far-keys") => far_keys = true,
             Some(s) if s.starts_with('-') => bail!("unknown option {s} (try --help)"),
             _ => dirs.push(arg.into()),
@@ -106,8 +128,8 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
     let choice = nvim_config.or(settings.nvim.config.map(Into::into));
     let cwd = std::env::current_dir().context("the current directory is gone")?;
     let resolve = |p: Option<&PathBuf>| {
-        let dir = p.map_or(cwd.clone(), |p| normalize(&cwd.join(p)));
-        if dir.is_dir() { Ok(dir) } else { bail!("not a directory: {}", dir.display()) }
+        let Some(dir) = p.map(|p| normalize(&cwd.join(p))) else { return Ok(None) };
+        if dir.is_dir() { Ok(Some(dir)) } else { bail!("not a directory: {}", dir.display()) }
     };
     Ok(Start::Run(Box::new(Config {
         nvim_program: program
@@ -119,9 +141,12 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
         show_hidden: settings.show_hidden,
         opener: settings.opener.map(|p| expand_home(&p)),
         choose: choose.map(|p| cwd.join(p)),
+        cd_file: cd_file.map(|p| cwd.join(p)),
+        state_file: state_dir().map(|d| d.join("nfar").join("state.json")),
         keys: Keymap::new(&settings.keys).context("bad [keys] in the settings")?,
         menu: settings.menu,
         dirs: [resolve(dirs.first())?, resolve(dirs.get(1))?],
+        cwd,
     })))
 }
 
@@ -157,6 +182,14 @@ fn config_dir() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("XDG_CONFIG_HOME")
         .or_else(|| if cfg!(windows) { var("APPDATA") } else { home().map(|h| h.join(".config")) })
+}
+
+/// Not with the settings, which people share between machines.
+fn state_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("XDG_STATE_HOME").or_else(|| {
+        if cfg!(windows) { var("LOCALAPPDATA") } else { home().map(|h| h.join(".local/state")) }
+    })
 }
 
 pub fn home() -> Option<PathBuf> {

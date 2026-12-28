@@ -52,11 +52,19 @@ pub struct Options {
     pub view_only: bool,
     /// `None` opens an empty buffer.
     pub file: Option<PathBuf>,
-    /// Start on the last line instead of the first.
-    pub at_end: bool,
+    pub start: StartAt,
     pub cwd: PathBuf,
     pub width: u16,
     pub height: u16,
+}
+
+/// Where the cursor is at first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartAt {
+    Top,
+    End,
+    /// Line and byte column, both from 1.
+    Position(u64, u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +123,14 @@ fn command(
     if options.far_keys && !bundled {
         cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/lua/nfar/keys.lua').map()"]);
     }
-    if options.at_end {
-        cmd.arg("+");
+    match options.start {
+        StartAt::Top => {}
+        StartAt::End => {
+            cmd.arg("+");
+        }
+        StartAt::Position(line, column) => {
+            cmd.args(["-c", &format!("call cursor({line}, {column}) | normal! zvzz")]);
+        }
     }
     let cwd = sys::child_cwd(&options.cwd);
     if let Some(file) = &options.file {
