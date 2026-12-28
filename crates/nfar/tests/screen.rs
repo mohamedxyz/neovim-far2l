@@ -1641,3 +1641,17 @@ fn a_folder_that_goes_while_a_name_is_typed_is_still_the_one_meant() {
     }
     app.quit();
 }
+
+#[cfg(unix)]
+#[test]
+fn another_machine_has_no_project_menu() {
+    let Some(mut app) = on_another_machine() else { return };
+    // In the folder nfar was started from, which is not the one on screen.
+    let menu = "[[menu]]\ntitle = \"Here\"\ncommand = \"true\"\n";
+    fs::write(app.path(".nfar.toml"), menu).unwrap();
+    app.send(F2);
+    app.wait("The menu is empty");
+    app.send("\r");
+    app.wait_gone("The menu is empty");
+    app.quit();
+}

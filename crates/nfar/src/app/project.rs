@@ -4,7 +4,12 @@ use super::*;
 
 impl App {
     pub(super) fn user_menu(&mut self) {
-        let project = match ProjectMenu::find(&self.panel().dir) {
+        // The path of a folder elsewhere would be read as one from our own folder.
+        let found = match self.is_elsewhere(self.active) {
+            true => Ok(None),
+            false => ProjectMenu::find(&self.panel().dir),
+        };
+        let project = match found {
             Ok(project) => project,
             Err(e) => return self.error("Bad project menu", format!("{e:#}")),
         };
