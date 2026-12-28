@@ -3,12 +3,14 @@
 pub mod grid;
 pub mod job;
 pub mod panel;
+pub mod pick;
 pub mod text;
 
 pub use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 pub use grid::{CellGrid, CursorShape, GridCell, Rgb};
 pub use job::{ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress};
 pub use panel::{FileEntry, FileKind, PanelState, SortMode, ViewMode};
+pub use pick::PickItem;
 
 /// Everything the panels screen can ask the application to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +49,14 @@ pub enum Command {
     InvertSelection,
     /// Pick a drive (Windows) or a well-known place for a panel.
     ChangeDrive,
+    /// Jump to a file below the panel's folder by typing part of its name.
+    FindFile,
+    /// Search the contents of files below the panel's folder.
+    SearchText,
+    /// Bookmarked, recent and frequent folders.
+    Folders,
+    /// Bookmark the panel's folder, or remove its bookmark.
+    Bookmark,
     GoRoot,
     GoHome,
     /// Point the other panel at this panel's directory.

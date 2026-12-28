@@ -1,0 +1,17 @@
+[package]
+name = "nfar-find"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+anyhow.workspace = true
+grep-matcher.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

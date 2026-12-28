@@ -682,6 +682,7 @@ impl App {
                 }
             }
             Command::ChangeDrive => self.choose_drive(side),
+            Command::FindFile | Command::SearchText | Command::Folders | Command::Bookmark => {}
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
                 let root = self.panels[index].dir.ancestors().last().map(Path::to_owned);
