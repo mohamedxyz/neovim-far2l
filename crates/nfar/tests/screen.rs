@@ -854,7 +854,7 @@ fn git_shows_in_the_panels_and_compares() {
     app.wait("modified");
     app.send("\x1b");
     app.wait_gone("modified");
-    app.send(DOWN);
+    // The cursor is on the file that was picked.
     app.send(ALT_D);
     app.wait("alpha");
     app.send(F10);
