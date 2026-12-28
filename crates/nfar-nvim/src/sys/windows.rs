@@ -57,6 +57,11 @@ pub fn command(program: &Path, path: Option<OsString>) -> io::Result<Command> {
 }
 
 /// A process cannot start in a directory longer than `MAX_PATH`.
+/// A file name as nvim gave it, which is UTF-8 here.
+pub fn os_string(bytes: Vec<u8>) -> OsString {
+    String::from_utf8_lossy(&bytes).into_owned().into()
+}
+
 pub fn child_cwd(cwd: &Path) -> PathBuf {
     if cwd.as_os_str().encode_wide().count() < 258 { cwd.to_owned() } else { std::env::temp_dir() }
 }

@@ -46,18 +46,30 @@ local function save()
   end
 end
 
+-- Ask about a changed buffer that has no name. False to stay.
+local function settle(buf)
+  if buf ~= vim.api.nvim_get_current_buf() then
+    -- Show what the question is about. A window that will not take it is split.
+    if not pcall(vim.cmd, 'hide buffer ' .. buf) and not run('sbuffer ' .. buf) then
+      return false
+    end
+    vim.cmd('redraw')
+  end
+  local choice = vim.fn.confirm('Save changes to the new file?', '&Yes\n&No\n&Cancel', 1)
+  if choice == 2 then
+    vim.bo[buf].modified = false
+    return true
+  end
+  return choice == 1 and save_as()
+end
+
 local function quit()
-  local buf = vim.api.nvim_get_current_buf()
-  -- `:confirm` would silently call an unnamed buffer "Untitled".
-  if vim.bo[buf].modified and unnamed(buf) then
-    local choice = vim.fn.confirm('Save changes to the new file?', '&Yes\n&No\n&Cancel', 1)
-    if choice == 1 then
-      if not save_as() then
-        return
-      end
-    elseif choice == 2 then
-      vim.bo[buf].modified = false
-    else
+  -- `:confirm` would silently call an unnamed buffer "Untitled". The one on
+  -- screen is asked about first.
+  local bufs = vim.api.nvim_list_bufs()
+  table.insert(bufs, 1, vim.api.nvim_get_current_buf())
+  for _, buf in ipairs(bufs) do
+    if vim.bo[buf].modified and unnamed(buf) and not settle(buf) then
       return
     end
   end

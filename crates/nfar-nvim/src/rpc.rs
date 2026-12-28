@@ -3,6 +3,7 @@
 use rmpv::Value;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -30,7 +31,7 @@ type Pending = Arc<Mutex<Option<HashMap<u64, SyncSender<Reply>>>>>;
 
 pub struct Client {
     tx: Sender<Out>,
-    next: u64,
+    next: AtomicU64,
     pending: Pending,
 }
 
@@ -42,26 +43,25 @@ impl Client {
     pub fn new(writer: impl Write + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || write_loop(writer, rx));
-        Client { tx, next: 0, pending: Arc::new(Mutex::new(Some(HashMap::new()))) }
+        Client { tx, next: AtomicU64::new(1), pending: Arc::new(Mutex::new(Some(HashMap::new()))) }
     }
 
-    fn id(&mut self) -> u64 {
-        self.next += 1;
-        self.next
+    fn id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Send a request and ignore the reply.
-    pub fn send(&mut self, method: &str, params: Vec<Value>) {
+    pub fn send(&self, method: &str, params: Vec<Value>) {
         let id = self.id();
         let _ = self.tx.send(Out::Message(request(id, method, params)));
     }
 
-    pub fn resize(&mut self, width: u16, height: u16) {
+    pub fn resize(&self, width: u16, height: u16) {
         let id = self.id();
         let _ = self.tx.send(Out::Resize(id, width, height));
     }
 
-    pub fn call(&mut self, method: &str, params: Vec<Value>, timeout: Duration) -> Reply {
+    pub fn call(&self, method: &str, params: Vec<Value>, timeout: Duration) -> Reply {
         let id = self.id();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         lock(&self.pending).as_mut().ok_or("connection closed")?.insert(id, reply_tx);

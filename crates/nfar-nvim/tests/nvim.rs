@@ -6,7 +6,7 @@ mod os;
 
 use crossterm::event::{KeyModifiers as Mods, MouseButton, MouseEventKind};
 use nfar_core::{CellGrid, CursorShape, KeyCode, KeyEvent, MouseEvent, Rgb};
-use nfar_nvim::{Nvim, NvimConfig, Options, Status};
+use nfar_nvim::{Nvim, NvimConfig, Options, QuickfixItem, StartAt, Status};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ impl Sandbox {
             far_keys: false,
             view_only: false,
             file,
-            start: nfar_nvim::StartAt::Top,
+            start: StartAt::Top,
             compare_with: None,
             cwd: self.work(),
             width: 80,
@@ -555,4 +555,415 @@ fn missing_program() {
         spawn_error(&s, Path::new("nfar-no-such-nvim")),
         "Neovim was not found (looked for `nfar-no-such-nvim`)"
     );
+}
+
+impl Editor {
+    /// The value of a Vim expression, asked for from normal mode.
+    fn eval(&mut self, sandbox: &Sandbox, expression: &str) -> String {
+        let path = sandbox.root().join("value");
+        let _ = fs::remove_file(&path);
+        self.typed(&format!("\x1b:call writefile([{expression}], '{}')\n", path.display()));
+        wait("the value", || {
+            let value = fs::read_to_string(&path).ok()?;
+            value.ends_with('\n').then(|| value.trim_end_matches(['\r', '\n']).to_owned())
+        })
+    }
+
+    /// Ask until `expression` has the value `want`: requests and typed keys are
+    /// not carried out in the order they were sent.
+    fn expect(&mut self, sandbox: &Sandbox, expression: &str, want: &str) {
+        wait(want, || (self.eval(sandbox, expression) == want).then_some(()));
+    }
+
+    fn command(&mut self, command: &str) {
+        self.typed(&format!("\x1b:{command}\n"));
+    }
+
+    /// Wait for `open` to have arrived at `path`.
+    fn at(&self, path: &Path) {
+        let start = Instant::now();
+        loop {
+            let current = self.0.current_file();
+            if current.as_ref().is_some_and(|c| same_file(c, path)) {
+                return;
+            }
+            assert!(
+                start.elapsed() < DEADLINE,
+                "at {current:?}, not {path:?}:\n{}",
+                text(&self.0.grid())
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cursor_line(&mut self, sandbox: &Sandbox) -> String {
+        self.eval(sandbox, "line('.') .. ':' .. col('.')")
+    }
+}
+
+/// The same name in the same folder, however the folder was reached.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let folder = |p: &Path| p.parent().and_then(|d| fs::canonicalize(d).ok());
+    a.file_name() == b.file_name() && folder(a) == folder(b)
+}
+
+fn gone_from_screen(e: &Editor, needle: &str) {
+    wait("it to leave the screen", || (!text(&e.0.grid()).contains(needle)).then_some(()));
+}
+
+#[test]
+fn open_takes_any_name_literally() {
+    let s = Sandbox::new();
+    let mut names = os::odd_names();
+    names.extend(["#", "%", "a#b%c", "[x]", "{a,b}", "~x", "`true`"].map(OsString::from));
+    if cfg!(unix) {
+        names.extend(
+            ["a|b", "x|quit", "*", "a?", "end ", "back\\slash", "++ff=dos"].map(OsString::from),
+        );
+    }
+    let mut e = s.open(s.file("start", "start here\n"));
+    e.see("start here");
+    for (i, name) in names.iter().enumerate() {
+        let path = s.file(name, &format!("body number {i}.\n"));
+        e.0.open(Path::new(name), StartAt::Top);
+        e.see(&format!("body number {i}."));
+        e.at(&path);
+        let shown = e.0.grid();
+        assert!(!text(&shown).contains("Press ENTER"), "{name:?}:\n{}", text(&shown));
+    }
+    // Each one was opened as itself, so saving makes nothing new.
+    e.command("silent wall!");
+    let count = fs::read_dir(s.work()).unwrap().count();
+    assert_eq!(count, names.len() + 1);
+    assert_eq!(e.0.status(), Status::Running);
+}
+
+#[test]
+fn open_keeps_changes_and_places_the_cursor() {
+    for config in [NvimConfig::Bundled, NvimConfig::User] {
+        // Each leaves unsaved work and its swap file behind.
+        let s = Sandbox::new();
+        s.user_config("init.lua", "vim.o.hidden = false\nvim.o.startofline = false\n");
+        let lines: String = (1..=100).map(|i| format!("a{i} text\n")).collect();
+        let a = s.file("a.txt", &lines);
+        let b = s.file("b.txt", "bee one\nbee two\nbee three\n");
+        let mut e = s.spawn(s.options(config, Some(a.clone())));
+        e.see("a1 text");
+        e.typed("40G4|");
+        e.typed("iCHANGED\x1b");
+        e.see("CHANGED");
+        e.0.open(&b, StartAt::Position(2, 3));
+        e.see("bee two");
+        e.at(&b);
+        assert_eq!(e.cursor_line(&s), "2:3");
+        assert!(!text(&e.0.grid()).contains("E37"));
+        assert_eq!(e.0.unsaved().map(|n| n.len()), Some(1));
+
+        e.0.open(&a, StartAt::Top);
+        e.at(&a);
+        e.see("CHANGED");
+        assert_eq!(e.cursor_line(&s), "40:10", "the cursor is where it was");
+        e.0.open(&b, StartAt::End);
+        e.at(&b);
+        assert_eq!(e.cursor_line(&s), "3:1");
+        // Again, while already there.
+        e.0.open(&b, StartAt::Position(1, 5));
+        // Without a winbar the first line is at the very top.
+        wait("the cursor", || e.0.grid().cursor.filter(|c| c.0 == 4));
+        e.0.open(Path::new("new.txt"), StartAt::Top);
+        e.at(&s.work().join("new.txt"));
+        assert!(!s.work().join("new.txt").exists());
+    }
+}
+
+#[test]
+fn open_leaves_any_mode() {
+    let s = Sandbox::new();
+    let mut e = s.open(s.file("a.txt", "one\n"));
+    e.see("one");
+    let into: [(&str, &str); 7] = [
+        (":echo \"two\\nlines\"\n", "-- hit-enter prompt"),
+        ("i", "-- in insert"),
+        ("V", "-- visual"),
+        (":echo 'half", "-- command line"),
+        ("cc", "-- changing"),
+        (":terminal\ni", "-- terminal"),
+        ("q:", "-- command window"),
+    ];
+    for (i, (keys, what)) in into.into_iter().enumerate() {
+        let body = format!("file for case {i}.");
+        let path = s.file(format!("{i}.txt"), &format!("{body}\n"));
+        e.typed("\x1b");
+        e.typed(keys);
+        e.settled();
+        e.0.open(&path, StartAt::Top);
+        e.see(&body);
+        wait(what, || (e.0.grid().cursor_shape == CursorShape::Block).then_some(()));
+        e.at(&path);
+        assert_eq!(e.eval(&s, "mode()"), "n", "{what}");
+    }
+}
+
+#[test]
+fn open_uses_or_makes_a_normal_window() {
+    let s = Sandbox::new();
+    let mut e = s.open(s.file("a.txt", "one\n"));
+    e.see("one");
+    let mut cases = vec![
+        "copen",
+        "enew | setlocal buftype=nofile bufhidden=hide",
+        "only | enew | setlocal buftype=nofile",
+        "call nvim_open_win(nvim_create_buf(v:false, v:true), v:true, \
+         {'relative': 'editor', 'row': 12, 'col': 30, 'width': 20, 'height': 5})",
+    ];
+    if e.eval(&s, "exists('+winfixbuf')") == "1" {
+        cases.push("only | setlocal winfixbuf");
+    }
+    for (i, setup) in cases.into_iter().enumerate() {
+        e.command("silent! only!");
+        e.command(setup);
+        let special = e.eval(&s, "win_getid()");
+        let body = format!("file for case {i}.");
+        let path = s.file(format!("{i}.txt"), &format!("{body}\n"));
+        e.0.open(&path, StartAt::Top);
+        e.see(&body);
+        e.at(&path);
+        assert_eq!(e.eval(&s, "&buftype .. '.' .. win_gettype()"), ".", "{setup}");
+        if i == 0 {
+            assert_ne!(e.eval(&s, "win_getid()"), special);
+        }
+    }
+}
+
+#[test]
+fn a_swap_file_question_on_open_reaches_the_user() {
+    let s = Sandbox::new();
+    let b = s.file("b.txt", "bee\n");
+    let mut first = s.open(b.clone());
+    first.see("bee");
+    first.typed("Aprecious\x1b");
+    first.see("beeprecious");
+    assert!(first.0.is_modified());
+    drop(first);
+
+    let a = s.file("a.txt", "one\n");
+    let mut e = s.spawn(Options { height: 50, ..s.options(NvimConfig::Bundled, Some(a)) });
+    e.see("one");
+    let start = Instant::now();
+    e.0.open(&b, StartAt::Top);
+    assert!(start.elapsed() < Duration::from_secs(1), "open waited");
+    e.see("(R)ecover");
+    // Neovim 0.9 cannot answer at a question; later ones can.
+    let start = Instant::now();
+    assert!(e.0.unsaved().is_none_or(|names| names.is_empty()));
+    e.0.current_file();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    e.typed("r");
+    e.see("Press ENTER");
+    // Recovering has more than one thing to say.
+    wait("the recovered text", || {
+        let screen = text(&e.0.grid());
+        if screen.contains("Press ENTER") {
+            e.key(KeyCode::Enter);
+        }
+        screen.contains("beeprecious").then_some(())
+    });
+    e.at(&b);
+}
+
+#[test]
+fn unsaved_and_current_file() {
+    let s = Sandbox::new();
+    let a = s.file("a.txt", "one\n");
+    let mut e = s.open(a.clone());
+    e.see("one");
+    assert_eq!(e.0.unsaved(), Some(Vec::new()));
+    e.at(&a);
+    e.typed("Ax\x1b");
+    e.see("onex");
+    e.command("enew");
+    assert_eq!(wait("an answer", || e.0.current_file().is_none().then_some(1)), 1);
+    e.typed("iunnamed\x1b");
+    e.see("unnamed");
+    e.command("new | setlocal buftype=nofile | call setline(1, 'scratch')");
+    e.see("scratch");
+    assert_eq!(e.0.current_file(), None);
+    let names = wait("the names", || e.0.unsaved().filter(|n| n.len() == 2));
+    assert!(names.iter().any(|n| same_file(Path::new(n), &a)), "{names:?}");
+    assert!(names.contains(&String::new()), "{names:?}");
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_name_that_is_not_utf8_comes_back_exactly() {
+    use std::os::unix::ffi::OsStringExt;
+    let s = Sandbox::new();
+    let name = OsString::from_vec(b"bad\xff\xfe.txt".to_vec());
+    let path = s.file(&name, "odd body\n");
+    let e = s.open(path.clone());
+    e.see("odd body");
+    e.at(&path);
+}
+
+fn items(s: &Sandbox, count: usize) -> Vec<QuickfixItem> {
+    (0..count)
+        .map(|i| QuickfixItem {
+            file: s.work().join(format!("f{}.txt", i % 2000)),
+            line: i as u64 % 3 + 1,
+            column: 2,
+            text: format!("found {i}\0 here"),
+        })
+        .collect()
+}
+
+#[test]
+fn quickfix_is_filled_without_moving() {
+    let s = Sandbox::new();
+    s.file("f1.txt", "uno\ndos\ntres\n");
+    let mut e = s.open(s.file("a.txt", "one\ntwo\n"));
+    // At once: the editor may still be starting.
+    e.0.set_quickfix("search 'x'", &items(&s, 5), 1);
+    e.see("two");
+    let list = "getqflist({'idx': 0, 'size': 0, 'title': 0}).";
+    let summary = format!("{list}idx .. ' ' .. {list}size .. ' ' .. {list}title");
+    e.expect(&s, &summary, "2 5 search 'x'");
+    assert_eq!(e.eval(&s, "winnr('$') .. ' ' .. line('.') .. ' ' .. expand('%:t')"), "1 1 a.txt");
+    // Neovim has `]q` itself only from 0.11; the bundled config fills the gap.
+    e.typed("[q]q");
+    e.see("dos");
+    assert_eq!(e.cursor_line(&s), "2:2");
+
+    let many = items(&s, 10_000);
+    let start = Instant::now();
+    e.0.set_quickfix("many", &many, 20_000);
+    assert!(start.elapsed() < Duration::from_secs(1), "set_quickfix waited");
+    e.expect(&s, &summary, "10000 10000 many");
+    println!("10000 quickfix items in {:?}", start.elapsed());
+    e.0.set_quickfix("none", &[], 0);
+    e.expect(&s, &format!("{list}size"), "0");
+}
+
+/// A file and its older version, both differing from line 30 on.
+fn versions(s: &Sandbox) -> (PathBuf, PathBuf) {
+    let lines = |changed: &str| -> String {
+        (1..=60).map(|i| if i == 30 { changed.to_owned() } else { format!("line {i}\n") }).collect()
+    };
+    (s.file("now.txt", &lines("the new one\n")), s.file("older.txt", &lines("the old one\n")))
+}
+
+fn compare(s: &Sandbox, config: NvimConfig) -> (Editor, PathBuf) {
+    let (now, older) = versions(s);
+    let mut options = s.options(config, Some(now.clone()));
+    options.compare_with = Some(older);
+    options.far_keys = true;
+    let e = s.spawn(options);
+    e.see("the old one");
+    e.see("the new one");
+    (e, now)
+}
+
+#[test]
+fn compare_shows_the_older_version_on_the_left() {
+    for config in [NvimConfig::Bundled, NvimConfig::User] {
+        let s = Sandbox::new();
+        let (mut e, now) = compare(&s, config);
+        e.at(&now);
+        assert_eq!(e.cursor_line(&s), "30:1");
+        let shape = "winnr() .. winnr('$') .. &diff .. &modifiable";
+        assert_eq!(e.eval(&s, shape), "2211");
+        let older = "getwinvar(1, '&diff') .. getbufvar(winbufnr(1), '&modifiable') .. \
+                     getbufvar(winbufnr(1), '&readonly') .. getbufvar(winbufnr(1), '&buflisted') \
+                     .. getbufvar(winbufnr(1), '&bufhidden') .. bufname(winbufnr(1))";
+        let older = e.eval(&s, older);
+        assert!(older.starts_with("1010wipe") && older.ends_with("older.txt"), "{older}");
+        e.command("q");
+        assert_eq!(e.exit(), Status::Exited);
+    }
+}
+
+#[test]
+fn compare_ends_whole() {
+    for way in ["F10", ":q of a changed file", ":close", ":wq"] {
+        let s = Sandbox::new();
+        let (mut e, now) = compare(&s, NvimConfig::Bundled);
+        match way {
+            "F10" => e.key(KeyCode::F(10)),
+            ":q of a changed file" => {
+                e.typed("Amore\x1b");
+                e.command("q");
+                e.see("Save changes");
+                e.typed("y");
+            }
+            ":close" => e.command("close"),
+            _ => e.command("wq"),
+        }
+        assert_eq!(e.exit(), Status::Exited, "{way}");
+        assert_eq!(fs::read_to_string(&now).unwrap().contains("more"), way.ends_with("file"));
+    }
+}
+
+#[test]
+fn closing_the_older_version_ends_the_comparison() {
+    let s = Sandbox::new();
+    let (mut e, now) = compare(&s, NvimConfig::Bundled);
+    e.command("wincmd h");
+    e.command("q");
+    gone_from_screen(&e, "the old one");
+    e.at(&now);
+    assert_eq!(e.eval(&s, "winnr('$') .. &diff"), "10");
+}
+
+#[test]
+fn f10_asks_about_every_unsaved_buffer() {
+    let s = Sandbox::new();
+    let a = s.file("a.txt", "one\n");
+    let b = s.file("b.txt", "two\n");
+    let mut e = s.spawn(s.options(NvimConfig::Bundled, None));
+    e.see("[No Name]");
+    e.typed("ino name yet\x1b");
+    e.see("no name yet");
+    e.0.open(&a, StartAt::Top);
+    e.at(&a);
+    e.typed("Ax\x1b");
+    e.see("onex");
+    e.0.open(&b, StartAt::Top);
+    e.at(&b);
+    e.typed("Ay\x1b");
+    e.see("twoy");
+    e.key(KeyCode::F(10));
+    e.see("Save changes to the new file?");
+    e.typed("y");
+    e.see("Save file as:");
+    e.typed("c.txt\n");
+    let mut asked = 0;
+    while e.0.status() == Status::Running && asked < 5 {
+        e.settled();
+        if text(&e.0.grid()).contains("[Y]es") {
+            e.typed("y");
+            asked += 1;
+            e.settled();
+        }
+    }
+    assert_eq!(asked, 2, "one question for each named file");
+    assert_eq!(e.exit(), Status::Exited);
+    content(&s.work().join("c.txt"), "no name yet\n");
+    content(&a, "onex\n");
+    content(&b, "twoy\n");
+}
+
+/// Printed with `--nocapture`, in release for numbers worth quoting.
+#[test]
+fn time_to_a_frame() {
+    let s = Sandbox::new();
+    let a = s.file("a.txt", "first file\n");
+    let b = s.file("b.txt", "second file\n");
+    let start = Instant::now();
+    let mut e = s.open(a);
+    e.see("first file");
+    println!("spawn to first frame with the file: {:?}", start.elapsed());
+    e.settled();
+    let start = Instant::now();
+    e.0.open(&b, StartAt::Top);
+    e.see("second file");
+    println!("open in a running editor: {:?}", start.elapsed());
 }
