@@ -80,6 +80,7 @@ fn every_small_size() {
                         command_line: &line,
                         shell,
                         modifiers: KeyModifiers::NONE,
+                        labels: None,
                         clock: "18:27",
                     };
                     let cursor = draw_screen(area, &mut buf, &view);
@@ -202,6 +203,7 @@ fn hidden_panels_show_the_shell() {
         command_line: &line,
         shell: Some(&shell),
         modifiers: KeyModifiers::NONE,
+        labels: None,
         clock: "18:27",
     };
     assert_eq!(draw_screen(area, &mut buf, &view), Some((2, 0)));

@@ -89,6 +89,7 @@ fn screen(w: u16, h: u16, left: ViewMode, right: ViewMode, selected: bool) -> Bu
         command_line: &line,
         shell: None,
         modifiers: KeyModifiers::NONE,
+        labels: None,
         clock: "18:27",
     };
     draw_screen(area, &mut buf, &view);

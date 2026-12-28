@@ -14,7 +14,7 @@
 ║ф   ║ ███████████████████████████████████████████░░░░░░░░░░░░░░░░░░  71% ║    ║
 ║    ║ Files: 3 of 7                                                      ║    ║
 ║f   ╟────────────────────────────────────────────────────────────────────╢    ║
-║f   ║                             { Cancel }                             ║    ║
+║f   ║                     { Background } [ Cancel ]                      ║    ║
 ║f   ╚════════════════════════════════════════════════════════════════════╝    ║
 ║f                                                                             ║
 ╟──────────────────┴───────────────────╢╟──────────────────┴───────────────────╢
@@ -39,7 +39,7 @@
 ..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
 ..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
 ..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
-..gggggggggggggggggggggggggggggggggccccccccccgggggggggggggggggggggggggggggggggss
+..gggggggggggggggggggggggggccYcccccccccccgggGgggggggggggggggggggggggggggggggggss
 ..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
 ..ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggss
 ....ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss

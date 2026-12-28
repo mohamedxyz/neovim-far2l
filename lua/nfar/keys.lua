@@ -1,4 +1,5 @@
 -- Far's editor keys. Never replaces a mapping that already exists.
+local M = {}
 local view = vim.env.NFAR_VIEW == '1'
 
 local function report(err)
@@ -73,19 +74,23 @@ local function map(mode, lhs, rhs)
   end
 end
 
-for _, mode in ipairs({ 'n', 'i', 'x' }) do
-  local once = mode == 'i' and '<C-o>' or ''
-  map(mode, '<F2>', save)
-  map(mode, '<F7>', once .. '/')
-  map(mode, '<S-F7>', once .. 'n')
-  map(mode, '<F10>', quit)
-  if view then
-    map(mode, '<F3>', quit)
+function M.map()
+  for _, mode in ipairs({ 'n', 'i', 'x' }) do
+    local once = mode == 'i' and '<C-o>' or ''
+    map(mode, '<F2>', save)
+    map(mode, '<F7>', once .. '/')
+    map(mode, '<S-F7>', once .. 'n')
+    map(mode, '<F10>', quit)
+    if view then
+      map(mode, '<F3>', quit)
+    end
+  end
+
+  -- Normal mode only, so Esc in insert mode stays instant. A user's own <Esc>
+  -- mapping would be delayed by this one, so leave it alone then.
+  if vim.fn.maparg('<Esc>', 'n') == '' then
+    map('n', '<Esc><Esc>', quit)
   end
 end
 
--- Normal mode only, so Esc in insert mode stays instant. A user's own <Esc>
--- mapping would be delayed by this one, so leave it alone then.
-if vim.fn.maparg('<Esc>', 'n') == '' then
-  map('n', '<Esc><Esc>', quit)
-end
+return M

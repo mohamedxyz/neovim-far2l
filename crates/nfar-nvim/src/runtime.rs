@@ -1,4 +1,5 @@
-//! The compiled-in config, written to a cache dir named by its content.
+//! The plugin at the root of the repository and our config for it, compiled in and
+//! written to a cache dir named by its content.
 
 use crate::sys;
 use anyhow::{Context, Result};
@@ -8,10 +9,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const FILES: [(&str, &str); 3] = [
+const FILES: [(&str, &str); 4] = [
     ("init.lua", include_str!("../runtime/init.lua")),
-    ("far_keys.lua", include_str!("../runtime/far_keys.lua")),
-    ("colors/far.lua", include_str!("../runtime/colors/far.lua")),
+    ("lua/nfar/init.lua", include_str!("../../../lua/nfar/init.lua")),
+    ("lua/nfar/keys.lua", include_str!("../../../lua/nfar/keys.lua")),
+    ("colors/far.lua", include_str!("../../../colors/far.lua")),
 ];
 
 /// FNV-1a: stable across Rust versions, unlike the std hasher.
@@ -43,7 +45,7 @@ pub fn install(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     let root = sys::cache_root(env);
     let dir = root.join(format!("runtime-{:016x}", hash()));
     let context = || format!("cannot write the editor config to {}", dir.display());
-    for d in [&root, &dir, &dir.join("colors")] {
+    for d in [&root, &dir, &dir.join("colors"), &dir.join("lua"), &dir.join("lua/nfar")] {
         sys::private_dir(d).with_context(context)?;
     }
     for (name, content) in FILES {

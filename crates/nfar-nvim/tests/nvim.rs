@@ -76,6 +76,7 @@ impl Sandbox {
             far_keys: false,
             view_only: false,
             file,
+            at_end: false,
             cwd: self.work(),
             width: 80,
             height: 24,

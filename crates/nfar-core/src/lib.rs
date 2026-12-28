@@ -18,6 +18,8 @@ pub enum Command {
     View,
     Edit,
     EditNew,
+    /// Hand the entry to the desktop's own application.
+    Open,
     Copy,
     Move,
     MakeFolder,
@@ -32,6 +34,10 @@ pub enum Command {
     TogglePanels,
     ToggleLeft,
     ToggleRight,
+    /// The shell's output so far, in the viewer.
+    ShellOutput,
+    /// Bring the background file job to the front.
+    Jobs,
     Reread,
     ToggleHidden,
     SetView(ViewMode),

@@ -62,6 +62,9 @@ pub const ITEM_USER_MENU: &str = "&User menu";
 pub const ITEM_SWAP: &str = "&Swap panels";
 pub const ITEM_PANELS: &str = "&Panels On/Off";
 pub const ITEM_SYNC: &str = "Sync &other panel";
+pub const ITEM_OPEN: &str = "Open in its &app";
+pub const ITEM_OUTPUT: &str = "Shell ou&tput";
+pub const ITEM_JOBS: &str = "File &job";
 pub const ITEM_HOME: &str = "Go &home";
 pub const ITEM_ROOT: &str = "Go to &root";
 pub const ITEM_HIDDEN: &str = "Show &hidden files";
@@ -69,7 +72,8 @@ pub const ITEM_HELP: &str = "H&elp";
 pub const ITEM_QUIT: &str = "&Quit";
 
 // Dialogs.
-pub const BUTTON_CANCEL: &str = "Cancel";
+pub const BUTTON_CANCEL: &str = "&Cancel";
+pub const BUTTON_BACKGROUND: &str = "&Background";
 pub const PROGRESS_TO: &str = "to";
 
 pub fn progress_total(done: &str, total: &str) -> String {

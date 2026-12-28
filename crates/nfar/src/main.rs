@@ -59,7 +59,7 @@ fn main() -> Result<()> {
         )?;
     }
 
-    let result = app::App::new(config, terminal.size()?).and_then(|app| app.run(&mut terminal));
+    let result = app::App::new(*config, terminal.size()?).and_then(|app| app.run(&mut terminal));
     restore();
     result
 }

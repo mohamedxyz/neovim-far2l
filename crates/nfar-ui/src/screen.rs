@@ -16,7 +16,9 @@ pub struct ScreenView<'a> {
     /// Shell output shown where panels are hidden.
     pub shell: Option<&'a CellGrid>,
     pub modifiers: KeyModifiers,
-    /// `HH:MM` for the corner clock. Passed in so tests are repeatable.
+    /// Keybar labels, where they are not the usual ones.
+    pub labels: Option<&'a [&'a str; 12]>,
+    /// `HH:MM` for the corner clock, and anything to say before it. Passed in so tests are repeatable.
     pub clock: &'a str,
 }
 
@@ -58,7 +60,10 @@ pub fn draw_screen(area: Rect, buf: &mut Buffer, view: &ScreenView) -> Option<(u
         }
     }
     let keys = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    keybar::draw(keys, buf, view.modifiers);
+    match view.labels {
+        Some(labels) => keybar::draw_labels(keys, buf, *labels),
+        None => keybar::draw(keys, buf, view.modifiers),
+    }
     // With both panels hidden the shell has the screen and draws its own prompt.
     if view.visible == [false; 2] {
         return shell_cursor;

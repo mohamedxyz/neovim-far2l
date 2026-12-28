@@ -1,4 +1,4 @@
--- nfar's bundled config: stock Neovim in Far's colours. It stays modal.
+-- nfar's bundled config: stock Neovim with our own plugin. It stays modal.
 local dir = vim.env.NFAR_RUNTIME
 vim.opt.runtimepath:prepend(dir)
 
@@ -7,7 +7,7 @@ o.termguicolors = true
 o.background = 'dark'
 vim.cmd('filetype plugin indent on')
 vim.cmd('syntax enable')
-vim.cmd.colorscheme('far')
+require('nfar').setup({ keys = true, colors = true })
 
 -- One Far-like status line, at the top.
 o.laststatus = 0
@@ -31,5 +31,3 @@ o.smartcase = true
 if vim.fn.has('clipboard') == 1 then
   o.clipboard = 'unnamedplus'
 end
-
-dofile(dir .. '/far_keys.lua')

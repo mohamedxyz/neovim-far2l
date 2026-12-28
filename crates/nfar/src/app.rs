@@ -1,6 +1,6 @@
 use crate::color::Depth;
 use crate::config::{Config, expand_home, home, normalize};
-use crate::keys;
+use crate::keys::{self, Keymap};
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::SetCursorStyle,
@@ -14,7 +14,7 @@ use nfar_core::{
     CellGrid, Command, ConflictReply, CursorShape, ErrorReply, JobEvent, JobKind, JobRequest,
     PanelState, Progress, Side, text::display_name,
 };
-use nfar_fs::{JobHandle, Watcher};
+use nfar_fs::{JobHandle, OpensAs, Watcher};
 use nfar_nvim::{Nvim, NvimConfig, Status};
 use nfar_term::Shell;
 use nfar_ui::{
@@ -25,13 +25,17 @@ use ratatui::{
     DefaultTerminal,
     layout::{Position, Rect, Size},
 };
+use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Files above this size ask before opening in Neovim.
 const BIG_FILE: u64 = 64 << 20;
+/// How long quitting waits for a cancelled job to tidy up after itself.
+const JOB_GRACE: Duration = Duration::from_secs(5);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 enum AppEvent {
@@ -39,6 +43,8 @@ enum AppEvent {
     InputClosed,
     Job(JobEvent),
     Changed(PathBuf),
+    /// The desktop could not open something.
+    OpenFailed(PathBuf, String),
     /// Neovim or the shell has something new to show.
     Wake,
 }
@@ -46,16 +52,37 @@ enum AppEvent {
 /// What to do with the answer to the open dialog.
 enum Ask {
     Info,
-    Quit,
+    /// The button that means yes.
+    Quit(usize),
     MakeFolder,
     EditNew,
-    Transfer { sources: Vec<PathBuf>, dest: PathBuf, shown: String, moving: bool },
-    Delete { paths: Vec<PathBuf>, wipe: bool },
-    Conflict { target: PathBuf, reply: Sender<ConflictReply> },
-    ConflictName { reply: Sender<ConflictReply> },
-    JobError { reply: Sender<ErrorReply> },
-    Group { select: bool },
-    BigFile { path: PathBuf, view: bool },
+    Transfer {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        shown: String,
+        moving: bool,
+    },
+    Delete {
+        paths: Vec<PathBuf>,
+        wipe: bool,
+    },
+    Conflict {
+        target: PathBuf,
+        reply: Sender<ConflictReply>,
+    },
+    ConflictName {
+        reply: Sender<ConflictReply>,
+    },
+    JobError {
+        reply: Sender<ErrorReply>,
+    },
+    Group {
+        select: bool,
+    },
+    BigFile {
+        path: PathBuf,
+        view: bool,
+    },
 }
 
 enum Overlay {
@@ -75,12 +102,22 @@ enum Outcome {
 struct Job {
     handle: JobHandle,
     dialog: Dialog,
+    kind: JobKind,
+    sources: Vec<PathBuf>,
+    percent: u64,
+    background: bool,
+    /// It was only brought to the front for a question.
+    visiting: bool,
+    /// What it wants to know before it can go on.
+    question: Option<(Dialog, Ask)>,
 }
 
 struct Editor {
     nvim: Nvim,
     file: Option<PathBuf>,
     keybar: Option<bool>,
+    /// Removed once the editor is closed.
+    _temporary: Option<tempfile::TempPath>,
 }
 
 pub struct App {
@@ -95,10 +132,14 @@ pub struct App {
     history_pos: usize,
     overlay: Option<Overlay>,
     job: Option<Job>,
+    /// Jobs that start when the running one is done.
+    queue: VecDeque<JobRequest>,
     editor: Option<Editor>,
     shell: Option<Shell>,
     /// Set while a command started from the command line is running.
     command_started: Option<Instant>,
+    /// Where the shell was when the panels were last hidden.
+    shell_was_in: Option<PathBuf>,
     last_click: Option<(Instant, Side, usize)>,
     cursor_shape: CursorShape,
     watcher: Option<Watcher>,
@@ -142,9 +183,11 @@ impl App {
             history_pos: 0,
             overlay: None,
             job: None,
+            queue: VecDeque::new(),
             editor: None,
             shell: None,
             command_started: None,
+            shell_was_in: None,
             last_click: None,
             cursor_shape: CursorShape::Bar,
             watcher,
@@ -162,6 +205,7 @@ impl App {
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             self.poll_children();
+            self.ask_job_question();
             self.draw(terminal)?;
             // Tick for the clock, and faster while waiting for a command to end.
             let wait = if self.command_started.is_some() { 50 } else { 1000 };
@@ -179,7 +223,26 @@ impl App {
                 }
             }
         }
+        self.stop_jobs();
         Ok(())
+    }
+
+    /// Cancel what is running and let it remove its unfinished copy.
+    fn stop_jobs(&mut self) {
+        self.queue.clear();
+        // Answers that will not come any more count as Cancel.
+        self.overlay = None;
+        let Some(job) = self.job.take() else { return };
+        job.handle.cancel();
+        drop(job.question);
+        let deadline = Instant::now() + JOB_GRACE;
+        while let Ok(event) =
+            self.inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if matches!(event, AppEvent::Job(JobEvent::Done { .. })) {
+                return;
+            }
+        }
     }
 
     fn handle(&mut self, event: AppEvent) {
@@ -193,8 +256,15 @@ impl App {
             AppEvent::Input(_) | AppEvent::Wake => {}
             AppEvent::InputClosed => self.quit = true,
             AppEvent::Job(event) => self.job_event(event),
+            AppEvent::OpenFailed(path, why) => {
+                let name = path.file_name().map(display_name).unwrap_or_default();
+                let hint = "F3 and F4 open it in Neovim.";
+                if self.overlay.is_none() && self.editor.is_none() {
+                    self.error("Cannot open", format!("{name}\n{why}\n{hint}"));
+                }
+            }
             AppEvent::Changed(dir) => {
-                if self.job.is_none() {
+                if self.job.as_ref().is_none_or(|j| j.background) {
                     for side in [Side::Left, Side::Right] {
                         if self.panels[side.index()].dir == dir {
                             self.reread(side);
@@ -207,8 +277,25 @@ impl App {
 
     // ---- drawing ----
 
-    fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    /// The clock, and before it what the background job is doing.
+    fn corner(&self) -> String {
         let clock = nfar_ui::clock();
+        let Some(job) = self.job.as_ref().filter(|j| j.background) else { return clock };
+        let (title, _) = labels(job.kind);
+        if job.question.is_some() {
+            let key = self.config.keys.shown((Command::Jobs, None));
+            return format!("{title} has a question: {key} {clock}");
+        }
+        let more = match self.queue.len() {
+            0 => String::new(),
+            n => format!(" +{n}"),
+        };
+        format!("{title} {}%{more} {clock}", job.percent)
+    }
+
+    fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let clock = self.corner();
+        let labels = self.config.keys.labels();
         let mut shape = CursorShape::Bar;
         terminal.draw(|frame| {
             let area = frame.area();
@@ -238,6 +325,7 @@ impl App {
                         command_line: &self.command_line,
                         shell: grid.as_ref(),
                         modifiers: KeyModifiers::NONE,
+                        labels: labels.as_ref(),
                         clock: &clock,
                     },
                 );
@@ -255,8 +343,8 @@ impl App {
                     menu.draw(area, buf);
                     cursor = None;
                 }
-                (None, Some(job)) => cursor = job.dialog.draw(area, buf),
-                (None, None) => {}
+                (None, Some(job)) if !job.background => cursor = job.dialog.draw(area, buf),
+                (None, _) => {}
             }
             self.depth.apply(buf);
             if let Some((x, y)) = cursor {
@@ -306,17 +394,16 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(key);
         }
-        if let Some(job) = &mut self.job {
-            if !matches!(job.dialog.key(key), DialogResult::Open) {
-                job.handle.cancel();
-            }
-            return;
+        if let Some(job) = self.job.as_mut().filter(|j| !j.background) {
+            let result = job.dialog.key(key);
+            return self.job_dialog(&result);
         }
         if let Some(editor) = &mut self.editor {
             return editor.nvim.key(key);
         }
         if self.visible == [false; 2] {
-            let ctrl_o = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o');
+            let command = self.config.keys.command(key).map(|(command, _)| command);
+            let ctrl_o = command == Some(Command::TogglePanels);
             match &mut self.shell {
                 // At an idle prompt the F-keys are Far's; a running program gets them all.
                 Some(shell)
@@ -327,6 +414,8 @@ impl App {
                 {
                     return shell.key(key);
                 }
+                // Stays in the shell, unlike the others.
+                Some(_) if command == Some(Command::ShellOutput) => return self.shell_output(),
                 _ => self.show_panels(),
             }
             if ctrl_o {
@@ -337,7 +426,7 @@ impl App {
     }
 
     fn panel_key(&mut self, key: KeyEvent) {
-        if let Some((command, side)) = keys::command(key) {
+        if let Some((command, side)) = self.config.keys.command(key) {
             return self.command(command, side);
         }
         let empty = self.command_line.text().is_empty();
@@ -424,7 +513,7 @@ impl App {
         match &mut self.overlay {
             Some(Overlay::Dialog(dialog, _)) => dialog.paste(text),
             Some(_) => {}
-            None if self.job.is_some() => {}
+            None if self.job.as_ref().is_some_and(|j| !j.background) => {}
             None => {
                 if let Some(editor) = &mut self.editor {
                     editor.nvim.paste(text);
@@ -444,11 +533,9 @@ impl App {
             return self.overlay_mouse(mouse);
         }
         let area = self.area();
-        if let Some(job) = &mut self.job {
-            if job.dialog.mouse(area, mouse) != DialogResult::Open {
-                job.handle.cancel();
-            }
-            return;
+        if let Some(job) = self.job.as_mut().filter(|j| !j.background) {
+            let result = job.dialog.mouse(area, mouse);
+            return self.job_dialog(&result);
         }
         let (_, body) = self.body_size();
         let has_keybar = self.editor.as_ref().is_none_or(|e| e.keybar.is_some());
@@ -463,6 +550,12 @@ impl App {
         }
         if let Some(editor) = &mut self.editor {
             return editor.nvim.mouse(mouse);
+        }
+        if self.visible == [false; 2] {
+            if let Some(shell) = &mut self.shell {
+                shell.mouse(mouse);
+            }
+            return;
         }
         let areas = panel_areas(area);
         let at = Position { x: mouse.column, y: mouse.row };
@@ -504,12 +597,18 @@ impl App {
         let side = side.unwrap_or(self.active);
         let index = side.index();
         match command {
-            Command::Help => self.info("Help", HELP.lines().map(Into::into).collect()),
+            Command::Help => self.info("Help", help(&self.config.keys)),
             Command::UserMenu => self.user_menu(),
             Command::View => self.open_current(true),
             Command::Edit => self.open_current(false),
             Command::EditNew => self
                 .ask(Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]), Ask::EditNew),
+            Command::Open => {
+                if let Some(entry) = self.panel().current() {
+                    let path = self.panel().dir.join(&entry.name);
+                    self.open_with_system(normalize(&path));
+                }
+            }
             Command::Copy => self.ask_transfer(false),
             Command::Move => self.ask_transfer(true),
             Command::MakeFolder => self.ask(
@@ -519,13 +618,27 @@ impl App {
             Command::Delete => self.ask_delete(false),
             Command::Wipe => self.ask_delete(true),
             Command::TopMenu => {
-                let menu = TopMenu::with_panels(self.active, [&self.panels[0], &self.panels[1]]);
+                let menu = TopMenu::with_panels(self.active, [&self.panels[0], &self.panels[1]])
+                    .with_shortcuts(self.config.keys.menu_shortcuts());
                 self.overlay = Some(Overlay::Menu(menu));
             }
             Command::Quit => {
-                let text = vec!["Do you want to quit nfar?".to_string()];
-                self.ask(Dialog::message("Quit", &text, &["&Yes", "&No"], false), Ask::Quit);
+                let mut text = self.unfinished();
+                let risky = !text.is_empty();
+                text.push("Do you want to quit nfar?".to_string());
+                // Enter must not be what stops something.
+                let (buttons, yes) =
+                    if risky { (["&No", "&Yes"], 1) } else { (["&Yes", "&No"], 0) };
+                self.ask(Dialog::message("Quit", &text, &buttons, risky), Ask::Quit(yes));
             }
+            Command::ShellOutput => self.shell_output(),
+            Command::Jobs => match &mut self.job {
+                Some(job) => {
+                    job.background = false;
+                    job.visiting = job.question.is_some();
+                }
+                None => self.info("Files", vec!["No file job is running.".to_string()]),
+            },
             Command::SwitchPanel => {
                 if self.visible[self.active.other().index()] {
                     self.active = self.active.other();
@@ -599,7 +712,7 @@ impl App {
     fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
         match ask {
             Ask::Info => {}
-            Ask::Quit => self.quit = matches!(answer, Some((0, _))),
+            Ask::Quit(yes) => self.quit = matches!(answer, Some((button, _)) if button == yes),
             Ask::MakeFolder => {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
@@ -655,12 +768,14 @@ impl App {
                     _ => ConflictReply::Cancel,
                 };
                 let _ = reply.send(choice);
+                self.job_answered();
             }
             Ask::ConflictName { reply } => {
                 let _ = reply.send(match answer {
                     Some((0, name)) => ConflictReply::Rename(name.into()),
                     _ => ConflictReply::Cancel,
                 });
+                self.job_answered();
             }
             Ask::JobError { reply } => {
                 let _ = reply.send(match answer {
@@ -669,6 +784,7 @@ impl App {
                     Some((2, _)) => ErrorReply::SkipAll,
                     _ => ErrorReply::Cancel,
                 });
+                self.job_answered();
             }
             Ask::Group { select } => {
                 let Some((0, mask)) = answer else { return };
@@ -748,8 +864,19 @@ impl App {
 
     // ---- file jobs ----
 
+    /// Start `request`, or queue it behind the job that is running.
     fn start_job(&mut self, request: JobRequest) {
-        let (title, verb) = labels(request.kind());
+        if self.job.is_some() {
+            self.unselect(sources(&request));
+            self.queue.push_back(request);
+        } else {
+            self.launch(request, false);
+        }
+    }
+
+    fn launch(&mut self, request: JobRequest, background: bool) {
+        let kind = request.kind();
+        let (title, verb) = labels(kind);
         let (tx, rx) = mpsc::channel();
         let events = self.events.clone();
         let forward = std::thread::Builder::new().name("job-events".into()).spawn(move || {
@@ -764,8 +891,80 @@ impl App {
         }
         self.job = Some(Job {
             dialog: Dialog::progress(title, verb, &Progress::default()),
+            kind,
+            sources: sources(&request).to_vec(),
+            percent: 0,
+            background,
+            visiting: false,
+            question: None,
             handle: nfar_fs::start(request, tx),
         });
+    }
+
+    fn job_dialog(&mut self, result: &DialogResult) {
+        let Some(job) = &mut self.job else { return };
+        match result {
+            DialogResult::Open => {}
+            DialogResult::Button(1, _) => job.handle.cancel(),
+            _ => job.background = true,
+        }
+    }
+
+    /// Put the job's question on screen, unless it is in the background: then
+    /// it must not take keys meant for something else.
+    fn ask_job_question(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let Some(job) = self.job.as_mut().filter(|j| !j.background) else { return };
+        if let Some((dialog, ask)) = job.question.take() {
+            self.ask(dialog, ask);
+        }
+    }
+
+    fn job_question(&mut self, dialog: Dialog, ask: Ask) {
+        if let Some(job) = &mut self.job {
+            job.question = Some((dialog, ask));
+        }
+    }
+
+    fn job_answered(&mut self) {
+        if let Some(job) = &mut self.job
+            && std::mem::take(&mut job.visiting)
+        {
+            job.background = true;
+        }
+    }
+
+    fn unselect(&mut self, paths: &[PathBuf]) {
+        for panel in &mut self.panels {
+            for path in paths {
+                if path.parent() == Some(&panel.dir)
+                    && let Some(name) = path.file_name()
+                {
+                    panel.selected.remove(name);
+                }
+            }
+        }
+    }
+
+    /// What quitting now would stop, in words.
+    fn unfinished(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(shell) = self.shell.as_ref().filter(|s| s.is_busy() && !s.is_starting()) {
+            out.push(match shell.foreground() {
+                Some(line) => {
+                    let line: String = display_name(&line).chars().take(60).collect();
+                    format!("Still running, and will be stopped: {line}")
+                }
+                None => "A command is still running and will be stopped.".into(),
+            });
+        }
+        if let Some(job) = &self.job {
+            let (title, _) = labels(job.kind);
+            out.push(format!("{title} is at {}% and will be cancelled.", job.percent));
+        }
+        out
     }
 
     fn job_event(&mut self, event: JobEvent) {
@@ -773,6 +972,11 @@ impl App {
             JobEvent::Progress(_, progress) => {
                 if let Some(job) = &mut self.job {
                     job.dialog.set_progress(&progress);
+                    let (done, total) = match progress.bytes_total {
+                        0 => (progress.files_done, progress.files_total),
+                        bytes => (progress.bytes_done, bytes),
+                    };
+                    job.percent = (done.min(total) * 100).checked_div(total).unwrap_or(0);
                 }
             }
             JobEvent::Conflict { target, source, reply, .. } => {
@@ -784,7 +988,7 @@ impl App {
                     file_line("Existing", &target),
                 ];
                 let buttons = ["&Overwrite", "&All", "&Skip", "S&kip all", "&Rename", "&Cancel"];
-                self.ask(
+                self.job_question(
                     Dialog::message("Warning", &lines, &buttons, true),
                     Ask::Conflict { target, reply },
                 );
@@ -792,12 +996,16 @@ impl App {
             JobEvent::Error { path, message, reply, .. } => {
                 let lines = [message, display_name(path.as_os_str())];
                 let buttons = ["&Retry", "&Skip", "S&kip all", "&Cancel"];
-                self.ask(Dialog::message("Error", &lines, &buttons, true), Ask::JobError { reply });
+                let dialog = Dialog::message("Error", &lines, &buttons, true);
+                self.job_question(dialog, Ask::JobError { reply });
             }
             JobEvent::Done { cancelled, .. } => {
-                self.job = None;
-                if !cancelled {
-                    self.panel_mut().selected.clear();
+                let done = self.job.take();
+                if let Some(job) = done.filter(|_| !cancelled) {
+                    self.unselect(&job.sources);
+                }
+                if let Some(next) = self.queue.pop_front() {
+                    self.launch(next, true);
                 }
                 self.reread(Side::Left);
                 self.reread(Side::Right);
@@ -903,19 +1111,58 @@ impl App {
             self.go_parent();
         } else if entry.is_dir {
             self.go(self.active, path);
-        } else if entry.is_executable() {
-            match nfar_term::launch_line(&entry.name) {
-                Some(line) => self.run_line(&line),
-                None => self.error("Cannot run", "This file name cannot be typed."),
-            }
-        } else {
+        } else if self.config.choose.is_some() {
             self.open_current(false);
+        } else {
+            match nfar_fs::opens_as(&path, &entry) {
+                OpensAs::Program => match nfar_term::launch_line(&entry.name) {
+                    Some(line) => self.run_line(&line),
+                    None => self.error("Cannot run", "This file name cannot be typed."),
+                },
+                OpensAs::Binary => self.open_with_system(path),
+                OpensAs::Text => self.open_current(false),
+            }
+        }
+    }
+
+    fn open_with_system(&mut self, path: PathBuf) {
+        let (opener, events) = (self.config.opener.clone(), self.events.clone());
+        let started = std::thread::Builder::new().name("open".into()).spawn(move || {
+            if let Err(e) = nfar_fs::open_with_system(&path, opener.as_deref()) {
+                let _ = events.send(AppEvent::OpenFailed(path, e.to_string()));
+            }
+        });
+        if let Err(e) = started {
+            self.error("Error", e);
+        }
+    }
+
+    /// Leave the picked files for whoever started us with `--choose`.
+    fn choose(&mut self, file: &Path, picked: &[PathBuf]) {
+        if !self.unfinished().is_empty() {
+            return self.error("Not yet", "Something is still running.");
+        }
+        let mut list = Vec::new();
+        for path in picked {
+            list.extend(path.as_os_str().as_encoded_bytes());
+            list.push(0);
+        }
+        match std::fs::write(file, list) {
+            Ok(()) => self.quit = true,
+            Err(e) => self.error("Cannot write the list of files", e),
         }
     }
 
     // ---- editor ----
 
     fn open_current(&mut self, view: bool) {
+        if let Some(file) = self.config.choose.clone().filter(|_| !view) {
+            let picked = self.panel().targets();
+            let files = picked.iter().filter(|p| !p.is_dir()).cloned().collect::<Vec<_>>();
+            if !files.is_empty() {
+                return self.choose(&file, &files);
+            }
+        }
         let Some(entry) = self.panel().current().cloned() else { return };
         if entry.is_dir {
             return self.enter();
@@ -936,6 +1183,32 @@ impl App {
     }
 
     fn open_editor(&mut self, path: PathBuf, view_only: bool) {
+        if let Some(file) = self.config.choose.clone().filter(|_| !view_only) {
+            return self.choose(&file, &[path]);
+        }
+        self.start_editor(path, view_only, None);
+    }
+
+    /// The shell's output in the viewer, to search it and copy from it.
+    fn shell_output(&mut self) {
+        let text = match &self.shell {
+            Some(shell) => shell.text(),
+            None => return self.info("Shell", vec!["No command has been run yet.".to_string()]),
+        };
+        // Readable by us alone: output can hold secrets.
+        let file = tempfile::Builder::new().prefix("nfar-shell-").suffix(".txt").tempfile();
+        match file.and_then(|mut f| f.write_all(text.as_bytes()).map(|()| f.into_temp_path())) {
+            Ok(temporary) => self.start_editor(temporary.to_path_buf(), true, Some(temporary)),
+            Err(e) => self.error("Cannot save the output", e),
+        }
+    }
+
+    fn start_editor(
+        &mut self,
+        path: PathBuf,
+        view_only: bool,
+        temporary: Option<tempfile::TempPath>,
+    ) {
         let far_keys = self.config.far_keys || self.config.nvim_config == NvimConfig::Bundled;
         let (width, body) = self.body_size();
         let tx = self.events.clone();
@@ -946,6 +1219,7 @@ impl App {
                 far_keys,
                 view_only,
                 file: Some(path.clone()),
+                at_end: temporary.is_some(),
                 cwd: self.panel().dir.clone(),
                 width,
                 height: if far_keys { body } else { self.size.height.max(1) },
@@ -956,8 +1230,12 @@ impl App {
         );
         match nvim {
             Ok(nvim) => {
-                self.editor =
-                    Some(Editor { nvim, file: Some(path), keybar: far_keys.then_some(view_only) });
+                self.editor = Some(Editor {
+                    nvim,
+                    file: Some(path),
+                    keybar: far_keys.then_some(view_only),
+                    _temporary: temporary,
+                });
             }
             Err(e) => self.error("Cannot start Neovim", format!("{e:#}")),
         }
@@ -1000,13 +1278,40 @@ impl App {
     fn show_panels(&mut self) {
         self.command_started = None;
         self.visible = [true; 2];
+        self.follow_shell();
         self.reread(Side::Left);
         self.reread(Side::Right);
     }
 
+    /// If the shell has moved while it had the screen, the panel goes after it.
+    fn follow_shell(&mut self) {
+        let Some(shell) = self.shell.as_ref().filter(|s| !s.is_busy()) else { return };
+        let Some(dir) = shell.cwd() else { return };
+        // Unmoved, it may be somewhere the panel has long left.
+        if self.shell_was_in.as_ref() != Some(&dir)
+            && !same_dir(&dir, &self.panel().dir)
+            && dir.is_dir()
+        {
+            self.go(self.active, dir);
+        }
+    }
+
+    /// And the other way round, when the panels go away.
+    fn lead_shell(&mut self) {
+        let dir = self.panel().dir.clone();
+        let Some(shell) = &mut self.shell else { return };
+        self.shell_was_in = shell.cwd();
+        if !shell.is_busy() && self.shell_was_in.as_ref().is_some_and(|d| !same_dir(d, &dir)) {
+            shell.run(&dir, "");
+        }
+    }
+
     fn hide_panels(&mut self) {
         match self.ensure_shell() {
-            Ok(_) => self.visible = [false; 2],
+            Ok(_) => {
+                self.visible = [false; 2];
+                self.lead_shell();
+            }
             Err(e) => self.error("Cannot start the shell", format!("{e:#}")),
         }
     }
@@ -1063,7 +1368,9 @@ impl App {
                 self.error("Shell is busy", "Something is still running. Ctrl+O shows it.")
             }
             Ok(shell) => {
+                let was_in = shell.cwd();
                 shell.run(&dir, line);
+                self.shell_was_in = was_in;
                 self.command_started = Some(Instant::now());
                 self.visible = [false; 2];
             }
@@ -1152,6 +1459,27 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     out + rest
 }
 
+fn sources(request: &JobRequest) -> &[PathBuf] {
+    match request {
+        JobRequest::Copy { sources, .. } | JobRequest::Move { sources, .. } => sources,
+        JobRequest::Trash { paths } | JobRequest::Wipe { paths } => paths,
+    }
+}
+
+/// The shell reports real paths, while a panel may have come through a symlink.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn help(keys: &Keymap) -> Vec<String> {
+    let mut lines: Vec<String> = HELP.lines().map(Into::into).collect();
+    let changes: Vec<String> = keys.changes().collect();
+    if !changes.is_empty() {
+        lines.push(format!("Changed in config.toml: {}", changes.join(", ")));
+    }
+    lines
+}
+
 /// `D:` alone means the root of that drive on Windows.
 fn drive_root(text: &str) -> Option<PathBuf> {
     let drive = matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
@@ -1223,6 +1551,8 @@ Alt+F1 Alt+F2 change drive, left and right
 Tab other panel, Ins select, + - * select by mask
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
+Shift+F2 shell output, Shift+PgUp scrolls it
+Ctrl+B file job in the background, Shift+Enter open
 Ctrl+H hidden files, Ctrl+1..3 view, Ctrl+F3..F7 sort
 Ctrl+E Ctrl+X command history, Ctrl+Enter insert name
 In the editor: F2 save, F7 search, F10 quit";

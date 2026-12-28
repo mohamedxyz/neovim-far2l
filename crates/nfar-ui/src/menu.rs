@@ -5,15 +5,22 @@ use nfar_core::{
     ViewMode, text,
 };
 use ratatui::{buffer::Buffer, layout::Position, layout::Rect};
+use std::borrow::Cow;
 
 /// Label, shortcut and command. `None` is a divider.
-type Item = Option<(&'static str, &'static str, Command)>;
+type Item = Option<(&'static str, Cow<'static, str>, Command)>;
+
+/// A command, the panel it is aimed at if not the active one, and its key.
+pub type Shortcut = (Command, Option<Side>, String);
 
 const MENUS: usize = 5;
 const TITLES: [&str; MENUS] =
     [s::MENU_LEFT, s::MENU_FILES, s::MENU_COMMANDS, s::MENU_OPTIONS, s::MENU_RIGHT];
 
-fn side_menu(toggle: Command, shortcut: &'static str, drive: &'static str) -> Vec<Item> {
+/// An item with its usual shortcut.
+type Fixed = Option<(&'static str, &'static str, Command)>;
+
+fn side_menu(toggle: Command, shortcut: &'static str, drive: &'static str) -> Vec<Fixed> {
     use Command::{SetSort, SetView};
     let sort = |label, key, mode| Some((label, key, SetSort(mode)));
     vec![
@@ -33,7 +40,7 @@ fn side_menu(toggle: Command, shortcut: &'static str, drive: &'static str) -> Ve
     ]
 }
 
-fn items(menu: usize) -> Vec<Item> {
+fn fixed_items(menu: usize) -> Vec<Fixed> {
     use Command as C;
     match menu {
         0 => side_menu(C::ToggleLeft, "Ctrl-F1", "Alt-F1"),
@@ -57,6 +64,10 @@ fn items(menu: usize) -> Vec<Item> {
             Some((s::ITEM_PANELS, "Ctrl-O", C::TogglePanels)),
             Some((s::ITEM_SYNC, "", C::SyncOther)),
             None,
+            Some((s::ITEM_OPEN, "Shift-Enter", C::Open)),
+            Some((s::ITEM_OUTPUT, "Shift-F2", C::ShellOutput)),
+            Some((s::ITEM_JOBS, "Ctrl-B", C::Jobs)),
+            None,
             Some((s::ITEM_HOME, "", C::GoHome)),
             Some((s::ITEM_ROOT, "", C::GoRoot)),
         ],
@@ -79,6 +90,8 @@ pub struct TopMenu {
     active: Side,
     /// View, sort and hidden-files setting of each panel, for the check marks.
     panels: Option<[(ViewMode, SortMode, bool); 2]>,
+    /// Replace the usual shortcuts of these commands.
+    shortcuts: Vec<Shortcut>,
 }
 
 /// The title bar's clickable span for each menu, left to right.
@@ -118,6 +131,7 @@ impl TopMenu {
             dropped: true,
             active,
             panels: None,
+            shortcuts: Vec::new(),
         }
     }
 
@@ -127,6 +141,24 @@ impl TopMenu {
             panels: Some(panels.map(|p| (p.view, p.sort, p.show_hidden))),
             ..Self::new(active)
         }
+    }
+
+    /// Show these keys instead of the usual ones; an empty one shows nothing.
+    pub fn with_shortcuts(self, shortcuts: Vec<Shortcut>) -> Self {
+        TopMenu { shortcuts, ..self }
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let side = self.side();
+        let key = |command, usual| {
+            let mine = |(c, s, _): &&Shortcut| *c == command && (s.is_none() || *s == side);
+            match self.shortcuts.iter().find(mine) {
+                Some((.., key)) => key.clone().into(),
+                None => Cow::Borrowed(usual),
+            }
+        };
+        let fixed = fixed_items(self.menu).into_iter();
+        fixed.map(|item| item.map(|(label, usual, c)| (label, key(c, usual), c))).collect()
     }
 
     fn side(&self) -> Option<Side> {
@@ -156,7 +188,7 @@ impl TopMenu {
     }
 
     fn step(&mut self, forward: bool) {
-        let items = items(self.menu);
+        let items = self.items();
         let n = items.len();
         loop {
             self.item = (self.item + if forward { 1 } else { n - 1 }) % n;
@@ -183,9 +215,9 @@ impl TopMenu {
             KeyCode::Down => self.step(true),
             KeyCode::Up => self.step(false),
             KeyCode::Home if self.dropped => self.item = 0,
-            KeyCode::End if self.dropped => self.item = items(self.menu).len() - 1,
+            KeyCode::End if self.dropped => self.item = self.items().len() - 1,
             KeyCode::Enter => {
-                if let Some((_, _, command)) = items(self.menu)[self.item] {
+                if let Some((_, _, command)) = self.items()[self.item] {
                     return MenuResult::Chosen(command, self.side());
                 }
             }
@@ -193,7 +225,7 @@ impl TopMenu {
                 let is =
                     |label: &str| draw::hotkey_of(label).is_some_and(|h| draw::same_letter(h, c));
                 if self.dropped {
-                    let hit = items(self.menu).into_iter().flatten().find(|(label, ..)| is(label));
+                    let hit = self.items().into_iter().flatten().find(|(label, ..)| is(label));
                     if let Some((_, _, command)) = hit {
                         return MenuResult::Chosen(command, self.side());
                     }
@@ -227,7 +259,7 @@ impl TopMenu {
                 let inside = at.x > rect.x && at.x < rect.right() - 1;
                 if inside && at.y > rect.y && at.y < rect.bottom() - 1 {
                     let i = first + usize::from(at.y - rect.y - 1);
-                    if let Some(Some((_, _, command))) = items(self.menu).get(i) {
+                    if let Some(Some((_, _, command))) = self.items().get(i) {
                         self.item = i;
                         return MenuResult::Chosen(*command, self.side());
                     }
@@ -243,7 +275,7 @@ impl TopMenu {
         if !self.dropped || area.is_empty() {
             return None;
         }
-        let items = items(self.menu);
+        let items = self.items();
         let (labels, shortcuts) = column_widths(&items);
         let width = ((labels + shortcuts + 6) as u16).min(area.width);
         let height = (items.len() as u16 + 2).min(area.height - 1);
@@ -282,7 +314,7 @@ impl TopMenu {
         let Some((rect, first)) = self.drop_layout(area) else {
             return;
         };
-        let items = items(self.menu);
+        let items = self.items();
         let (labels, _) = column_widths(&items);
         draw::shadow(buf, rect);
         draw::clear(buf, rect, theme::MENU);
@@ -293,7 +325,7 @@ impl TopMenu {
         let shown = items.iter().enumerate().skip(first).take(visible);
         for (row, (i, item)) in shown.enumerate() {
             let y = rect.y + 1 + row as u16;
-            let Some((label, shortcut, command)) = *item else {
+            let Some((label, shortcut, command)) = item else {
                 draw::divider(buf, rect, y, theme::MENU);
                 continue;
             };
@@ -303,7 +335,7 @@ impl TopMenu {
                 (theme::MENU, theme::MENU_HOTKEY)
             };
             draw::run(buf, x + 1, y, " ", inner, style);
-            if self.checked(command) {
+            if self.checked(*command) {
                 draw::put(buf, x + 1, y, "√", inner, style);
             }
             draw::label(buf, x + 2, y, label, inner.saturating_sub(1), style, hot);

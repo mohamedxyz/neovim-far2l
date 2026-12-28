@@ -182,10 +182,11 @@ impl Dialog {
         Self::new(title, body, buttons, false)
     }
 
-    /// Copy/move/delete progress with file and total bars, and a Cancel button.
+    /// Copy/move/delete progress with file and total bars. Button 0 sends the job
+    /// to the background, button 1 cancels it.
     pub fn progress(title: &str, verb: &str, progress: &Progress) -> Self {
         let body = Body::Progress { verb: verb.to_owned(), progress: progress.clone() };
-        Self::new(title, body, &[strings::BUTTON_CANCEL], false)
+        Self::new(title, body, &[strings::BUTTON_BACKGROUND, strings::BUTTON_CANCEL], false)
     }
 
     /// Update a progress dialog in place.

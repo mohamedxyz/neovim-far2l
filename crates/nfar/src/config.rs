@@ -1,6 +1,8 @@
+use crate::keys::Keymap;
 use anyhow::{Context, Result, bail};
 use nfar_nvim::NvimConfig;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +16,9 @@ Options:
       --nvim <PROGRAM>      Neovim to run (default: nvim)
       --far-keys            Far's F2/F7/F10 in the editor with your own config too
       --config <FILE>       Settings file (default: see below)
+      --choose <FILE>       Pick files for another program: instead of opening
+                            them, write their paths to FILE, each ending in a
+                            NUL character, and quit
   -h, --help
   -V, --version
 
@@ -26,6 +31,9 @@ Settings are read from ~/.config/nfar/config.toml, or on Windows from
 struct File {
     nvim: NvimSection,
     show_hidden: bool,
+    /// Program that opens what is not text, instead of the desktop's choice.
+    opener: Option<String>,
+    keys: BTreeMap<String, String>,
     menu: Vec<MenuItem>,
 }
 
@@ -53,18 +61,23 @@ pub struct Config {
     pub nvim_config: NvimConfig,
     pub far_keys: bool,
     pub show_hidden: bool,
+    pub opener: Option<PathBuf>,
+    /// Write picked files here instead of opening them.
+    pub choose: Option<PathBuf>,
+    pub keys: Keymap,
     pub menu: Vec<MenuItem>,
     pub dirs: [PathBuf; 2],
 }
 
 pub enum Start {
-    Run(Config),
+    Run(Box<Config>),
     Print(String),
 }
 
 pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
     let mut args = args;
     let (mut nvim_config, mut program, mut file, mut far_keys) = (None, None, None, false);
+    let mut choose = None;
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut only_dirs = false;
     while let Some(arg) = args.next() {
@@ -79,6 +92,7 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
             Some("--nvim-config") => nvim_config = Some(value("--nvim-config")?),
             Some("--nvim") => program = Some(value("--nvim")?),
             Some("--config") => file = Some(PathBuf::from(value("--config")?)),
+            Some("--choose") => choose = Some(PathBuf::from(value("--choose")?)),
             Some("--far-keys") => far_keys = true,
             Some(s) if s.starts_with('-') => bail!("unknown option {s} (try --help)"),
             _ => dirs.push(arg.into()),
@@ -95,7 +109,7 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
         let dir = p.map_or(cwd.clone(), |p| normalize(&cwd.join(p)));
         if dir.is_dir() { Ok(dir) } else { bail!("not a directory: {}", dir.display()) }
     };
-    Ok(Start::Run(Config {
+    Ok(Start::Run(Box::new(Config {
         nvim_program: program
             .map(PathBuf::from)
             .or(settings.nvim.program.map(|p| expand_home(&p)))
@@ -103,9 +117,12 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
         nvim_config: parse_nvim_config(choice.as_deref(), &cwd)?,
         far_keys: far_keys || settings.nvim.far_keys,
         show_hidden: settings.show_hidden,
+        opener: settings.opener.map(|p| expand_home(&p)),
+        choose: choose.map(|p| cwd.join(p)),
+        keys: Keymap::new(&settings.keys).context("bad [keys] in the settings")?,
         menu: settings.menu,
         dirs: [resolve(dirs.first())?, resolve(dirs.get(1))?],
-    }))
+    })))
 }
 
 fn parse_nvim_config(choice: Option<&OsStr>, cwd: &Path) -> Result<NvimConfig> {

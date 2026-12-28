@@ -52,6 +52,8 @@ pub struct Options {
     pub view_only: bool,
     /// `None` opens an empty buffer.
     pub file: Option<PathBuf>,
+    /// Start on the last line instead of the first.
+    pub at_end: bool,
     pub cwd: PathBuf,
     pub width: u16,
     pub height: u16,
@@ -111,7 +113,10 @@ fn command(
         cmd.args(["-c", "setlocal nomodifiable"]);
     }
     if options.far_keys && !bundled {
-        cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/far_keys.lua')"]);
+        cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/lua/nfar/keys.lua').map()"]);
+    }
+    if options.at_end {
+        cmd.arg("+");
     }
     let cwd = sys::child_cwd(&options.cwd);
     if let Some(file) = &options.file {

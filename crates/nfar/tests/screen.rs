@@ -392,3 +392,240 @@ fn the_mouse_works() {
     app.wait("6 bytes in 1 file");
     app.quit();
 }
+
+/// The folder named in the title of the left panel.
+fn left_title(app: &App) -> String {
+    app.text().lines().next().unwrap_or_default().split('╗').next().unwrap_or_default().to_owned()
+}
+
+fn settings(text: &'static str) -> impl FnOnce(&Path) {
+    move |root: &Path| {
+        // Windows looks in APPDATA, which the tests point at the home folder,
+        // unless XDG_CONFIG_HOME is set, which it is.
+        let dir = root.join("home/.config/nfar");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), text).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_runs_programs_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut app = App::start_with(&[], |root| {
+        for (name, text) in [("a.txt", "touch ran_a\n"), ("b.txt", "#!/bin/sh\ntouch ran_b\n")] {
+            let path = root.join("left").join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+    });
+    app.send(DOWN);
+    app.send("\r");
+    app.wait("touch ran_a");
+    app.wait("Save");
+    app.send(F10);
+    app.wait("5Copy");
+    app.send(DOWN);
+    app.send("\r");
+    let ran = app.path("left/ran_b");
+    app.until("the script", || ran.exists());
+    app.wait("ran_b");
+    assert!(!app.path("left/ran_a").exists());
+    app.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_files_go_to_the_desktop() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut app = App::start_with(&[], |root| {
+        fs::write(root.join("left/0 pic.png"), b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let opener = root.join("opener");
+        fs::write(&opener, "#!/bin/sh\necho \"$1\" >\"$HOME/opened\"\nexit 3\n").unwrap();
+        fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+        settings("")(root);
+        let config = format!("opener = '{}'\n", opener.display());
+        fs::write(root.join("home/.config/nfar/config.toml"), config).unwrap();
+    });
+    app.send(DOWN);
+    app.send("\r");
+    let (opened, picture) = (app.path("home/opened"), app.path("left/0 pic.png"));
+    app.until("the opener", || {
+        fs::read_to_string(&opened).is_ok_and(|t| t == format!("{}\n", picture.display()))
+    });
+    app.wait("Cannot open");
+    app.send("\r");
+    app.wait_gone("Cannot open");
+    app.quit();
+}
+
+#[test]
+fn panels_and_shell_follow_each_other() {
+    let mut app = App::start_with(&[], |root| fs::create_dir(root.join("left/sub")).unwrap());
+    app.send("\x0f");
+    app.wait_gone("║");
+    app.send("cd sub\r");
+    app.send(if cfg!(windows) { "\"at$(1 + 1)\"\r" } else { "echo at$((1 + 1))\r" });
+    app.wait("at2");
+    // The prompt comes just after.
+    std::thread::sleep(Duration::from_millis(500));
+    app.send("\x0f");
+    app.until("the panel in sub", || left_title(&app).contains("sub"));
+
+    // Now the panel moves, by its own command line.
+    app.send("cd ../../right\r");
+    app.until("the panel in right", || left_title(&app).contains("right"));
+    app.send("\x0f");
+    app.wait_gone("║");
+    app.send("echo x > here.txt\r");
+    let here = app.path("right/here.txt");
+    app.until("a file in right", || here.is_file());
+    app.quit();
+}
+
+#[test]
+fn jobs_run_in_the_background_and_queue_up() {
+    let mut app = App::start_with(&[], |root| {
+        let big = fs::File::create(root.join("left/0.bin")).unwrap();
+        big.set_len(200 << 20).unwrap();
+        fs::write(root.join("right/a.txt"), "keep me").unwrap();
+    });
+    app.send(DOWN);
+    app.send(F5);
+    app.wait("Copy \"0.bin\" to");
+    // The second key arrives while the first is still being acted on.
+    app.send("\rb");
+    app.wait_job();
+    app.send(DOWN);
+    app.send(F5);
+    app.wait("Copy \"a.txt\" to");
+    app.send("\r");
+    // Its question does not get in the way until asked for.
+    app.wait("Copy has a question: Ctrl-B");
+    assert_eq!(app.path("right/0.bin").metadata().unwrap().len(), 200 << 20);
+    app.send("echo typing on");
+    app.wait("echo typing on");
+    app.send(F10);
+    app.wait("will be cancelled");
+    // Enter means No here.
+    app.send("\r");
+    app.wait_gone("will be cancelled");
+    app.send("\x02");
+    app.wait("already exists");
+    app.send("o");
+    let copy = app.path("right/a.txt");
+    app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
+    app.wait_gone("has a question");
+    app.quit();
+}
+
+#[test]
+fn quitting_mid_copy_leaves_nothing_behind() {
+    let mut app = App::start_with(&[], |root| {
+        let big = fs::File::create(root.join("left/0.bin")).unwrap();
+        big.set_len(400 << 20).unwrap();
+    });
+    app.send(DOWN);
+    app.send(F5);
+    app.wait("Copy \"0.bin\" to");
+    app.send("\rb");
+    // Quits whether or not the copy has finished by now.
+    app.send(F10);
+    app.send("y");
+    let deadline = Instant::now() + DEADLINE;
+    while app.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "did not quit\n{}", app.text());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left: Vec<_> =
+        fs::read_dir(app.path("right")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty() || left == ["0.bin"], "{left:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn quitting_names_what_is_still_running() {
+    let mut app = App::start(&[]);
+    app.send("sleep 30\r");
+    app.wait_gone("║");
+    app.send("\x0f");
+    app.wait("║");
+    app.send(F10);
+    app.wait("will be stopped");
+    if cfg!(target_os = "linux") {
+        app.wait("sleep 30");
+    }
+    // Enter means No here.
+    app.send("\r");
+    app.wait_gone("will be stopped");
+    app.send(F10);
+    app.wait("will be stopped");
+    app.send("y");
+    let deadline = Instant::now() + DEADLINE;
+    while app.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "did not quit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn shell_output_opens_in_neovim() {
+    let mut app = App::start(&[]);
+    app.send("\x0f");
+    app.wait_gone("║");
+    app.send(if cfg!(windows) {
+        "1..60 | % { \"line $_.\" }\r"
+    } else {
+        "i=0; while [ $i -lt 60 ]; do i=$((i+1)); echo line $i.; done\r"
+    });
+    app.wait("line 60.");
+    std::thread::sleep(Duration::from_millis(500));
+    // Shift+F2
+    app.send("\x1b[1;2Q");
+    app.wait("nfar-shell-");
+    app.wait("line 60.");
+    app.send("/line 1[.]\r");
+    app.wait("line 1.");
+    app.send(F3);
+    // Back in the shell, not in the panels.
+    app.wait("5Copy");
+    assert!(!app.text().contains('║'), "{}", app.text());
+    app.quit();
+}
+
+#[test]
+fn keys_can_be_changed() {
+    let change = settings("[keys]\n\"ctrl-g\" = \"make_folder\"\nf7 = \"none\"\nf11 = \"quit\"\n");
+    let mut app = App::start_with(&[], change);
+    assert!(!app.text().contains("MkFold"), "{}", app.text());
+    app.send(F7);
+    app.send("\x07");
+    app.wait("Create the folder");
+    app.send("\x1b");
+    app.wait_gone("Create the folder");
+    app.send(F9);
+    app.wait("Commands");
+    app.send("\x1b[C");
+    app.wait("Ctrl-G");
+    app.send("\x1b");
+    app.wait_gone("Ctrl-G");
+    app.send("\x1b");
+    app.wait_gone("Commands");
+    app.quit();
+}
+
+#[test]
+fn chooses_files_for_other_programs() {
+    let picked = TempDir::new().unwrap();
+    let list = picked.path().join("list");
+    let mut app = App::start(&["--choose", list.to_str().unwrap()]);
+    app.send(DOWN);
+    app.send(INSERT);
+    app.send(INSERT);
+    app.wait("in 2 files");
+    app.send(F4);
+    app.until("the list", || fs::read(&list).is_ok_and(|l| l.ends_with(b"\0")));
+    let list = fs::read_to_string(&list).unwrap();
+    let names: Vec<_> = list.split_terminator('\0').map(PathBuf::from).collect();
+    assert_eq!(names, [app.path("left/a.txt"), app.path("left/b.txt")]);
+}

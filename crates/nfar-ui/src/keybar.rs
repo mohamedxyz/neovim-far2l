@@ -19,6 +19,11 @@ pub fn draw(area: Rect, buf: &mut Buffer, modifiers: KeyModifiers) {
     row(area, buf, labels);
 }
 
+/// The bottom row with labels of the caller's own.
+pub fn draw_labels(area: Rect, buf: &mut Buffer, labels: [&str; 12]) {
+    row(area, buf, labels);
+}
+
 /// The bottom row under the editor or viewer.
 pub fn draw_editor(area: Rect, buf: &mut Buffer, view_only: bool) {
     let labels = if view_only { strings::KEYS_VIEW } else { strings::KEYS_EDIT };
