@@ -173,6 +173,8 @@ pub struct App {
     results: Option<(Box<Picker>, find::Pick)>,
     history_pos: usize,
     overlay: Option<Overlay>,
+    /// Errors and questions that came while the user was busy with something.
+    waiting: VecDeque<(Dialog, Ask)>,
     job: Option<Job>,
     /// Jobs that start when the running one is done.
     queue: VecDeque<JobRequest>,
@@ -246,6 +248,7 @@ impl App {
             search_form: Default::default(),
             results: None,
             overlay: None,
+            waiting: VecDeque::new(),
             job: None,
             queue: VecDeque::new(),
             editor: None,
@@ -280,6 +283,7 @@ impl App {
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<Option<String>> {
         while !self.quit {
             self.poll_children();
+            self.ask_waiting();
             self.ask_job_question();
             self.update_quick_view();
             self.draw(terminal)?;
@@ -384,9 +388,7 @@ impl App {
             AppEvent::OpenFailed(path, why) => {
                 let name = path.file_name().map(display_name).unwrap_or_default();
                 let hint = "F3 and F4 open it in Neovim.";
-                if self.overlay.is_none() && self.editor.is_none() {
-                    self.error("Cannot open", format!("{name}\n{why}\n{hint}"));
-                }
+                self.error("Cannot open", format!("{name}\n{why}\n{hint}"));
             }
             AppEvent::Changed(dir) => {
                 if self.job.as_ref().is_none_or(|j| j.background) {
@@ -900,15 +902,25 @@ impl App {
         self.ask(Dialog::message(title, &lines, &["OK"], false), Ask::Info);
     }
 
+    /// Errors take their turn: they never replace what is open, or each other.
     fn error(&mut self, title: &str, message: impl std::fmt::Display) {
-        // A job takes a question that goes unanswered for Cancel: ask it again later.
-        if let Some(Overlay::Dialog(dialog, ask)) = self.overlay.take()
-            && matches!(ask, Ask::Conflict { .. } | Ask::ConflictName { .. } | Ask::JobError { .. })
-        {
-            self.job_question(*dialog, ask);
-        }
         let lines: Vec<String> = message.to_string().lines().map(Into::into).collect();
-        self.ask(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
+        self.ask_when_free(Dialog::message(title, &lines, &["OK"], true), Ask::Info);
+    }
+
+    /// Ask at once, or else when the user is done with what is in the way.
+    fn ask_when_free(&mut self, dialog: Dialog, ask: Ask) {
+        self.waiting.push_back((dialog, ask));
+        self.ask_waiting();
+    }
+
+    fn ask_waiting(&mut self) {
+        if self.overlay.is_none()
+            && self.editor.is_none()
+            && let Some((dialog, ask)) = self.waiting.pop_front()
+        {
+            self.ask(dialog, ask);
+        }
     }
 
     fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
@@ -1329,12 +1341,7 @@ impl App {
         let moved = panel.dir != before;
         match nfar_fs::read_dir(&panel.dir, panel.show_hidden) {
             Ok(entries) => self.refill(side, entries),
-            Err(e) => {
-                let e = format!("{e:#}");
-                if self.overlay.is_none() {
-                    self.error("Cannot read the folder", e);
-                }
-            }
+            Err(e) => self.error("Cannot read the folder", format!("{e:#}")),
         }
         if moved {
             self.rewatch();

@@ -249,6 +249,10 @@ impl App {
     }
 
     fn back_from_editor(&mut self, file: Option<&Path>) {
+        // First, so that an error from rereading waits behind the list.
+        if let Some((picker, pick)) = self.results.take() {
+            self.overlay = Some(Overlay::Picker(picker, pick));
+        }
         self.reread(Side::Left);
         self.reread(Side::Right);
         if let Some(name) =
@@ -256,9 +260,6 @@ impl App {
         {
             let rows = self.rows(self.active);
             self.panel_mut().cursor_to(name, rows);
-        }
-        if let Some((picker, pick)) = self.results.take() {
-            self.overlay = Some(Overlay::Picker(picker, pick));
         }
     }
 
@@ -368,13 +369,13 @@ impl App {
                 }
                 let title = format!("Rename {}", renames.len());
                 let dialog = Dialog::message(&title, &lines, &["&Rename", "&Cancel"], false);
-                self.ask(dialog, Ask::Rename { dir, renames });
+                self.ask_when_free(dialog, Ask::Rename { dir, renames });
             }
             Err(e) => {
                 let lines: Vec<String> = format!("{e:#}").lines().map(Into::into).collect();
                 let buttons = ["&Edit again", "&Cancel"];
                 let dialog = Dialog::message("Cannot rename", &lines, &buttons, true);
-                self.ask(dialog, Ask::EditNames { dir, before, after });
+                self.ask_when_free(dialog, Ask::EditNames { dir, before, after });
             }
         }
     }

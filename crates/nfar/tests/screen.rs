@@ -1213,6 +1213,19 @@ fn undo_takes_back_only_what_it_showed() {
     app.quit();
 }
 
+/// The editor behind the panels, told to die in a moment.
+#[cfg(unix)]
+fn editor_that_will_die(app: &mut App) {
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("alpha");
+    app.send(
+        ":lua vim.defer_fn(function() (vim.uv or vim.loop).kill(vim.fn.getpid(), 9) end, 2000)\r",
+    );
+    app.send(F12);
+    app.wait("5Copy");
+}
+
 /// A late error must not answer the question of a running job with Cancel.
 #[cfg(unix)]
 #[test]
@@ -1220,26 +1233,37 @@ fn a_late_error_leaves_the_job_waiting() {
     let mut app = App::start_with(&[], |root| {
         fs::write(root.join("right/a.txt"), "old\n").unwrap();
     });
-    app.send(DOWN);
-    app.send(F4);
-    app.wait("alpha");
-    app.send(
-        ":lua vim.defer_fn(function() (vim.uv or vim.loop).kill(vim.fn.getpid(), 9) end, 3000)\r",
-    );
-    app.send(F12);
-    app.wait("5Copy");
+    editor_that_will_die(&mut app);
     app.send(F5);
     app.wait("Copy \"a.txt\"");
     app.send("\r");
     app.wait("already exists");
-    // The editor behind the panels dies now.
-    app.wait("Neovim stopped");
-    app.send("\r");
-    app.wait("already exists");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(app.text().contains("already exists"), "{}", app.text());
     app.send("o");
     let copy = app.path("right/a.txt");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == b"alpha\n"));
+    app.wait("Neovim stopped");
+    app.send("\r");
     app.wait_job();
+    app.quit();
+}
+
+/// What is being typed stays on screen; the error has its turn afterwards.
+#[cfg(unix)]
+#[test]
+fn a_late_error_waits_for_what_is_being_typed() {
+    let mut app = App::start(&[]);
+    editor_that_will_die(&mut app);
+    app.send(F7);
+    app.wait("Create the folder");
+    app.send("ma");
+    std::thread::sleep(Duration::from_secs(3));
+    app.send("de\r");
+    app.until("the folder", || app.path("left/made").is_dir());
+    app.wait("Neovim stopped");
+    app.send("\r");
+    app.wait_gone("Neovim stopped");
     app.quit();
 }
 
