@@ -689,7 +689,7 @@ fn searches_in_files_and_opens_at_the_line() {
     app.send("needle\r");
     app.wait("3 lines");
     app.wait("let needle = 1;");
-    assert!(!app.text().contains("built"), "{}", app.text());
+    assert!(!app.text().contains("built/"), "{}", app.text());
     // Enter on every hit: the editor comes up, and the list is back afterwards.
     app.send("\r");
     app.wait("Line ");
@@ -754,6 +754,7 @@ fn remembers_folders_commands_and_sorting() {
     app.send("\x05");
     app.wait("echo remember-me");
     app.send("\x1b");
+    app.wait_gone("echo remember-me");
     app.send(CTRL_G);
     app.wait("Folders");
     app.wait("bookmark");

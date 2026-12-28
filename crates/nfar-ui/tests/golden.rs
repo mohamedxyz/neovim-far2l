@@ -90,6 +90,7 @@ fn screen(w: u16, h: u16, left: ViewMode, right: ViewMode, selected: bool) -> Bu
         active: Side::Left,
         command_line: &line,
         shell: None,
+        preview: None,
         modifiers: KeyModifiers::NONE,
         labels: None,
         clock: "18:27",

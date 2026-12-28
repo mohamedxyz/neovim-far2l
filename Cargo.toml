@@ -17,6 +17,7 @@ nfar-term = { path = "crates/nfar-term" }
 nfar-find = { path = "crates/nfar-find" }
 nfar-state = { path = "crates/nfar-state" }
 nfar-git = { path = "crates/nfar-git" }
+nfar-preview = { path = "crates/nfar-preview" }
 anyhow = "1"
 crossterm = "0.29"
 grep-matcher = "0.1"

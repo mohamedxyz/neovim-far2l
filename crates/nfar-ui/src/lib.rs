@@ -9,6 +9,7 @@ pub mod keybar;
 pub mod menu;
 pub mod panel;
 pub mod picker;
+pub mod preview;
 pub mod screen;
 pub mod strings;
 pub mod theme;

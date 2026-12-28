@@ -987,6 +987,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfar-preview"
+version = "0.1.0"
+dependencies = [
+ "nfar-core",
+ "tempfile",
+]
+
+[[package]]
 name = "nfar-state"
 version = "0.1.0"
 dependencies = [

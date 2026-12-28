@@ -81,7 +81,13 @@ fn start_with(request: JobRequest, events: Sender<JobEvent>, trasher: Trasher) -
             job.done(kind, !matches!(result, Ok(Ok(()))));
         });
     if spawned.is_err() {
-        let _ = events.send(JobEvent::Done { id, kind, cancelled: true, skipped: 0 });
+        let _ = events.send(JobEvent::Done {
+            id,
+            kind,
+            cancelled: true,
+            skipped: 0,
+            moved: Vec::new(),
+        });
     }
     JobHandle { id, cancel }
 }
@@ -114,6 +120,8 @@ impl Job {
         match request {
             JobRequest::Copy { sources, dest } => self.transfer_all(false, sources, dest),
             JobRequest::Move { sources, dest } => self.transfer_all(true, sources, dest),
+            // Until the job engine learns it.
+            JobRequest::MoveBack { .. } => Ok(()),
             JobRequest::Trash { paths } => self.trash_all(paths, trasher),
             JobRequest::Wipe { paths } => self.wipe_all(paths),
         }?;
@@ -121,7 +129,13 @@ impl Job {
     }
 
     fn done(&self, kind: JobKind, cancelled: bool) {
-        let done = JobEvent::Done { id: self.id, kind, cancelled, skipped: self.skipped };
+        let done = JobEvent::Done {
+            id: self.id,
+            kind,
+            cancelled,
+            skipped: self.skipped,
+            moved: Vec::new(),
+        };
         let _ = self.events.send(done);
     }
 

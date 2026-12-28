@@ -1,5 +1,5 @@
 use crate::{InputLine, draw, keybar, panel, strings, theme};
-use nfar_core::{CellGrid, GridCell, KeyModifiers, PanelState, Rgb, Side, text};
+use nfar_core::{CellGrid, GridCell, KeyModifiers, PanelState, Preview, Rgb, Side, text};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,6 +15,8 @@ pub struct ScreenView<'a> {
     pub command_line: &'a InputLine,
     /// Shell output shown where panels are hidden.
     pub shell: Option<&'a CellGrid>,
+    /// The quick view, and how far it is scrolled, in place of the inactive panel.
+    pub preview: Option<(&'a Preview, usize)>,
     pub modifiers: KeyModifiers,
     /// Keybar labels, where they are not the usual ones.
     pub labels: Option<&'a [&'a str; 12]>,

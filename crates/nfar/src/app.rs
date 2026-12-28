@@ -415,6 +415,7 @@ impl App {
                         active: self.active,
                         command_line: &self.command_line,
                         shell: grid.as_ref(),
+                        preview: None,
                         modifiers: KeyModifiers::NONE,
                         labels: labels.as_ref(),
                         clock: &clock,
@@ -814,6 +815,7 @@ impl App {
                 }
             }
             Command::BulkRename => self.bulk_rename(),
+            Command::QuickView | Command::Undo | Command::Connect => {}
             Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
@@ -1462,6 +1464,7 @@ fn sources(request: &JobRequest) -> &[PathBuf] {
     match request {
         JobRequest::Copy { sources, .. } | JobRequest::Move { sources, .. } => sources,
         JobRequest::Trash { paths } | JobRequest::Wipe { paths } => paths,
+        JobRequest::MoveBack { .. } => &[],
     }
 }
 

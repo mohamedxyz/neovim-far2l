@@ -4,6 +4,7 @@ pub mod grid;
 pub mod job;
 pub mod panel;
 pub mod pick;
+pub mod preview;
 pub mod text;
 
 pub use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
@@ -11,6 +12,7 @@ pub use grid::{CellGrid, CursorShape, GridCell, Rgb};
 pub use job::{ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress};
 pub use panel::{FileEntry, FileKind, Mark, PanelState, SortMode, ViewMode};
 pub use pick::PickItem;
+pub use preview::Preview;
 
 /// Everything the panels screen can ask the application to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +65,12 @@ pub enum Command {
     BulkRename,
     /// Go back to the editor that was left open, or from it to the panels.
     SwitchEditor,
+    /// Show what is under the cursor in the other panel.
+    QuickView,
+    /// Take back the last move or rename.
+    Undo,
+    /// Open a folder on another machine.
+    Connect,
     /// Bookmark the panel's folder, or remove its bookmark.
     Bookmark,
     GoRoot,

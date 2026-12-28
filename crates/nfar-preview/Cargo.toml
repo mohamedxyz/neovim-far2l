@@ -1,0 +1,12 @@
+[package]
+name = "nfar-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nfar-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

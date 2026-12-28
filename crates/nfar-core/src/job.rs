@@ -29,6 +29,11 @@ pub enum JobRequest {
         sources: Vec<PathBuf>,
         dest: PathBuf,
     },
+    /// Take back earlier moves: each `(from, to)` is moved to exactly `to`,
+    /// whose folder is made if it is gone. Conflicts are asked about as usual.
+    MoveBack {
+        moves: Vec<(PathBuf, PathBuf)>,
+    },
     Trash {
         paths: Vec<PathBuf>,
     },
@@ -41,7 +46,7 @@ impl JobRequest {
     pub fn kind(&self) -> JobKind {
         match self {
             JobRequest::Copy { .. } => JobKind::Copy,
-            JobRequest::Move { .. } => JobKind::Move,
+            JobRequest::Move { .. } | JobRequest::MoveBack { .. } => JobKind::Move,
             JobRequest::Trash { .. } => JobKind::Trash,
             JobRequest::Wipe { .. } => JobKind::Wipe,
         }
@@ -102,5 +107,8 @@ pub enum JobEvent {
         kind: JobKind,
         cancelled: bool,
         skipped: u64,
+        /// From where to where, for each source that was moved whole without
+        /// replacing or joining anything. This is what can be taken back.
+        moved: Vec<(PathBuf, PathBuf)>,
     },
 }
