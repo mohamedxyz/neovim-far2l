@@ -1635,13 +1635,14 @@ fn a_folder_that_goes_while_a_name_is_typed_is_still_the_one_meant() {
         app.until("inside", || left_title(&app).contains("sub"));
         app.send(key);
         app.wait(asked);
-        fs::remove_dir_all(&sub).unwrap();
+        // Windows refuses while anything, even a passing look, has it open.
+        app.until("the deletion", || fs::remove_dir_all(&sub).is_ok());
         app.until("the panel to leave", || !left_title(&app).contains("sub"));
         app.send("new\r");
         if key == F7 {
             app.until("the folder", || sub.join("new").is_dir());
             assert!(!app.path("left/new").exists());
-            fs::remove_dir(sub.join("new")).unwrap();
+            app.until("the deletion", || fs::remove_dir(sub.join("new")).is_ok());
             app.send("\x1b[H");
             app.send("\x12");
         } else {
