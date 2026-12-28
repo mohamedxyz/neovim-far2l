@@ -567,3 +567,21 @@ fn an_owner_that_cannot_be_kept_is_asked_about() {
     assert_eq!((content.as_str(), user, group), ("old", 0, 0));
     assert!(alone(&server));
 }
+
+#[test]
+fn the_pool_lets_go_of_a_dead_connection() {
+    let Some(server) = Server::new() else { return };
+    let conn = server.machines.connection("box").unwrap();
+    let dead = Arc::downgrade(&conn);
+    let pid = server.lines("pids").remove(0);
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    let start = Instant::now();
+    while conn.alive() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(conn);
+    let fresh = server.machines.connection("box").unwrap();
+    assert!(fresh.alive());
+    assert!(dead.upgrade().is_none(), "something still holds the dead one");
+}
