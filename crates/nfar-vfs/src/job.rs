@@ -73,6 +73,8 @@ fn run_on(
         skipped: 0,
         written: HashMap::new(),
         inside: Vec::new(),
+        top: Vec::new(),
+        apart: None,
         open: Box::new(open),
         lives: Vec::new(),
     };
@@ -229,6 +231,10 @@ struct Job {
     written: HashMap<String, Vec<Vec<u8>>>,
     /// The folders being worked in, on both sides, with the innermost last.
     inside: Vec<(Side, Vec<u8>)>,
+    /// The source being transferred.
+    top: Vec<u8>,
+    /// A target folder shown not to be inside `top`, which goes for all below.
+    apart: Option<Vec<u8>>,
     /// Gives the side that a folder is on.
     open: Box<dyn Fn(&Path) -> Opened + Send>,
     /// The sides in use, to open again.

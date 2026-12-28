@@ -30,6 +30,8 @@ struct State {
     swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
+    /// Folders in which a marker is refused, as often as said.
+    denied: Vec<(Vec<u8>, u32)>,
 }
 
 /// A machine or an archive in memory.
@@ -202,6 +204,15 @@ impl Files for Memory {
     fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
         if self.0.lock().unwrap().nodes.contains_key(path) {
             return Err(ErrorKind::AlreadyExists.into());
+        }
+        if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
+            let mut state = self.0.lock().unwrap();
+            Self::trip(&mut state, "marker", &path[..at.max(1)])?;
+            let folder = &path[..at.max(1)];
+            if let Some((_, times)) = state.denied.iter_mut().find(|d| d.0 == folder && d.1 > 0) {
+                *times -= 1;
+                return Err(ErrorKind::PermissionDenied.into());
+            }
         }
         let mut data = Vec::new();
         content.read_to_end(&mut data)?;
@@ -1100,4 +1111,40 @@ fn what_comes_from_elsewhere_gets_no_more_than_the_umask_allows() {
     assert!(report.errors.is_empty(), "{report:?}");
     // The test's folder entries all say 0o755.
     assert_eq!((mode("d/open"), mode("d")), (mode("usual"), mode("usual") & 0o755));
+}
+
+#[test]
+fn a_marker_that_cannot_be_written_does_not_let_a_folder_into_itself() {
+    let nodes = [
+        ("/d", Node::Folder),
+        ("/d/f", file("f")),
+        ("/d/sub", Node::Folder),
+        ("/d/sub/g", file("g")),
+    ];
+    for request in [copy("ssh://h/d", "ssh://me@h/d/sub"), moving("ssh://h/d", "ssh://me@h/d/sub")]
+    {
+        let world = World::new(&nodes);
+        let before = world.machine.paths();
+        // Once, as when the connection is lost just then.
+        world.machine.fail("marker", "/d/sub/d", 1);
+        let report = world.run(request, &[], &[ErrorReply::Retry]);
+        assert_eq!(report.errors, ["marker failed", INTO_ITSELF]);
+        assert_eq!(world.machine.paths(), before);
+    }
+}
+
+#[test]
+fn a_folder_that_takes_no_marker_has_the_ones_below_looked_at() {
+    // `/s/p/s` is what `/s` would be merged into, and takes nothing new.
+    let world = World::new(&[
+        ("/s", Node::Folder),
+        ("/s/p", Node::Folder),
+        ("/s/p/s", Node::Folder),
+        ("/s/p/s/p", Node::Folder),
+    ]);
+    let before = world.machine.paths();
+    world.machine.0.lock().unwrap().denied.push((b"/s/p/s".to_vec(), u32::MAX));
+    let report = world.run(copy("ssh://h/s", "ssh://me@h/s/p"), &[], &[]);
+    assert_eq!(report.errors, [INTO_ITSELF]);
+    assert_eq!(world.machine.paths(), before);
 }

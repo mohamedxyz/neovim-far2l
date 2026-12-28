@@ -329,6 +329,8 @@ impl Job {
             {
                 continue;
             }
+            self.top.clone_from(source);
+            self.apart = None;
             self.transfer(ends, source, &mut target, 0)?;
         }
         Ok(())
@@ -490,14 +492,21 @@ impl Job {
                 Err(e) => return Err(fail(to, target, e)),
             }
         }
-        // Deeper down, the target is inside one that has been looked at.
-        if depth == 0
-            && let Err(e) = self.apart(ends, source, target, absent)
-        {
-            if absent {
-                let _ = to.files.remove(target, true);
+        // Nothing is gone into before this folder, or one above it, has been
+        // shown to be elsewhere: a retry comes by here again.
+        let known = self.apart.as_ref().is_some_and(|above| within(to, target, above));
+        if !known {
+            match self.apart(ends, source, target, absent) {
+                Ok(true) => self.apart = Some(target.to_vec()),
+                // Then the folders below are looked at one by one.
+                Ok(false) => {}
+                Err(e) => {
+                    if absent {
+                        let _ = to.files.remove(target, true);
+                    }
+                    return Err(e);
+                }
             }
-            return Err(e);
         }
         // The listing was of this folder only if it still is one.
         still_folder(from, source).map_err(|e| fail(from, source, e))?;
@@ -527,31 +536,37 @@ impl Job {
         Ok(Some(complete))
     }
 
-    /// Make sure that the folder `target` is neither `source` nor inside it,
-    /// by looking all through `source` for a file put into `target`. Names
-    /// cannot tell: one folder may be reached in many ways.
+    /// Make sure that the folder `target` is neither `source` nor inside the
+    /// source being transferred, by looking all through that for a file put
+    /// into `target`. Names cannot tell: one folder may be reached in many
+    /// ways. False means that nothing could be put there to look for.
     fn apart(
         &self,
         Ends { mv, from, to }: Ends,
         source: &[u8],
         target: &[u8],
         absent: bool,
-    ) -> Result<(), Fail> {
+    ) -> Result<bool, Fail> {
         if from.kind == SideKind::Archive {
-            return Ok(());
+            return Ok(true);
         }
         let path = temp_beside(to.disk(), &to.join(target, b"probe"));
         let probe = Temp { side: to, path, keep: false };
         if let Err(e) = to.files.write(&probe.path, &mut io::empty(), NewFile::default()) {
             // A folder that was there already might be the source itself,
             // and a move would then take it away.
-            return if mv && !absent { Err(fail(to, target, e)) } else { Ok(()) };
+            // Only a copy into a folder that may not be written to goes on:
+            // after anything else, such as a lost connection, nothing is known.
+            return match e.kind() {
+                ErrorKind::PermissionDenied if !mv && !absent => Ok(false),
+                _ => Err(fail(to, target, e)),
+            };
         }
         self.check()?;
-        match find(from, source, to.name(&probe.path), 0) {
-            Ok(Some(true)) if !absent => Err(fail(from, source, SAME_FILE)),
+        match find(from, &self.top, to.name(&probe.path), 0) {
+            Ok(Some(true)) if !absent && self.top == source => Err(fail(from, source, SAME_FILE)),
             Ok(Some(_)) => Err(fail(from, source, INTO_ITSELF)),
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(true),
             Err(e) => Err(fail(from, source, e)),
         }
     }
