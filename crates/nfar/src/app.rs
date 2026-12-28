@@ -103,7 +103,8 @@ enum Ask {
     Group {
         select: bool,
     },
-    Undo,
+    /// With the number of steps made when it was shown.
+    Undo(u64),
     Connect(Side),
     BigFile {
         path: PathBuf,
@@ -190,6 +191,8 @@ pub struct App {
     lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
     steps: Vec<undo::Step>,
+    /// How many steps there have ever been.
+    stepped: u64,
     shell: Option<Shell>,
     /// Set while a command started from the command line is running.
     command_started: Option<Instant>,
@@ -255,6 +258,7 @@ impl App {
             storing: 0,
             lent: Vec::new(),
             steps: Vec::new(),
+            stepped: 0,
             shell: None,
             command_started: None,
             shell_was_in: None,
@@ -1010,9 +1014,10 @@ impl App {
                     self.connect(side, target);
                 }
             }
-            Ask::Undo => {
+            Ask::Undo(stepped) => {
                 if let Some((0, _)) = answer {
-                    self.undo();
+                    // A job may have ended meanwhile; then show what is last now.
+                    if stepped == self.stepped { self.undo() } else { self.ask_undo() }
                 }
             }
             Ask::Trust(project) => {

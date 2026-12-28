@@ -1164,3 +1164,47 @@ fn works_on_other_machines() {
     app.wait_job();
     app.quit();
 }
+
+#[test]
+fn undo_takes_back_only_what_it_showed() {
+    let mut app = App::start_with(&[], |root| {
+        fs::write(root.join("left/c.txt"), "gamma\n").unwrap();
+        fs::write(root.join("right/c.txt"), "old\n").unwrap();
+    });
+    app.send(DOWN);
+    app.send(F6);
+    app.wait("Rename or move \"a.txt\"");
+    app.send("\r");
+    let (a, b) = (app.path("right/a.txt"), app.path("right/b.txt"));
+    app.until("the first move", || a.exists());
+    app.wait_job();
+
+    // A second move, in the background, stops to ask about c.txt.
+    app.send("\x1b[H");
+    app.send(DOWN);
+    app.send(INSERT);
+    app.send(INSERT);
+    app.send(F6);
+    app.wait("Rename or move 2");
+    app.send("\rb");
+    app.wait("has a question");
+    app.send("\x02");
+    app.wait("already exists");
+    // Undo is asked for before the job has reported that it is done.
+    app.send(&format!("s{CTRL_Z}"));
+    app.wait("Undo");
+    app.until("the second move", || b.exists());
+    app.wait_gone("has a question");
+    app.wait_gone("% ");
+
+    // It showed the first move, so it must not take back the second unasked.
+    app.send("\r");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(b.exists() && a.exists(), "{}", app.text());
+    app.wait("Undo");
+    app.send("\r");
+    app.until("the second move to be taken back", || !b.exists());
+    assert!(a.exists());
+    app.wait_job();
+    app.quit();
+}
