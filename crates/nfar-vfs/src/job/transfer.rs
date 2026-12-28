@@ -1,0 +1,545 @@
+//! Copy and move.
+
+use super::{
+    Cancelled, Conflict, DEPTH, Flow, Job, READ_ONLY, READ_ONLY_SOURCE, Side, SideKind, may_create,
+    one_machine, printable,
+};
+use crate::files::{Item, ItemKind, NewFile, set_mode, temp_beside};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
+
+/// The most read at once, so that cancelling and progress stay lively.
+const CHUNK: usize = 64 * 1024;
+
+enum Fail {
+    Cancel,
+    /// Where, shown, and why.
+    Io(std::path::PathBuf, String),
+}
+
+impl From<Cancelled> for Fail {
+    fn from(_: Cancelled) -> Self {
+        Fail::Cancel
+    }
+}
+
+fn fail(side: &Side, path: &[u8], why: impl ToString) -> Fail {
+    Fail::Io(side.shown(path), why.to_string())
+}
+
+/// `None` asks for the target to be looked at again; `Some` says whether
+/// everything under the source made it across.
+type Step = Result<Option<bool>, Fail>;
+
+/// What stays the same for every item of one transfer.
+#[derive(Clone, Copy)]
+struct Ends<'a> {
+    mv: bool,
+    from: &'a Side,
+    to: &'a Side,
+}
+
+/// The source of a file being copied: counts, reports and stops when cancelled.
+struct Watched<'a> {
+    content: Box<dyn Read + Send>,
+    job: &'a mut Job,
+    start: u64,
+    read: u64,
+    /// The source failed, rather than the target.
+    failed: Option<String>,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.job.check().map_err(|_| io::Error::other("cancelled"))?;
+        let most = buf.len().min(CHUNK);
+        let n = self.content.read(&mut buf[..most]).inspect_err(|e| {
+            if e.kind() != ErrorKind::Interrupted {
+                self.failed = Some(e.to_string());
+            }
+        })?;
+        self.read += n as u64;
+        self.job.progress.file_done = self.read;
+        self.job.progress.bytes_done = self.start.saturating_add(self.read);
+        self.job.tick();
+        Ok(n)
+    }
+}
+
+/// A temporary file, removed on drop unless it was renamed into place.
+struct Temp<'a> {
+    side: &'a Side,
+    path: Vec<u8>,
+    keep: bool,
+}
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = self.side.files.remove(&self.path, false);
+        }
+    }
+}
+
+/// Whether a failed rename may just mean that copying is needed.
+fn worth_copying(side: &Side, e: &io::Error) -> bool {
+    match e.kind() {
+        ErrorKind::CrossesDevices | ErrorKind::Unsupported => true,
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => false,
+        // Servers often say no more than "failure" for another filesystem.
+        _ => side.kind == SideKind::Machine,
+    }
+}
+
+/// `path` with links in its folders resolved, to compare places.
+fn real(side: &Side, path: &[u8]) -> Vec<u8> {
+    let name = side.name(path);
+    let above = side.parent(path);
+    if side.disk() {
+        let above = crate::files::os_string(above).map(std::path::PathBuf::from);
+        // The nearest part that exists, resolved, and then the rest.
+        let resolved = above.ok().and_then(|above| {
+            let found = above.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)))?;
+            Some(found.1.join(above.strip_prefix(found.0).ok()?))
+        });
+        return match resolved {
+            Some(dir) => side.join(dir.as_os_str().as_encoded_bytes(), name),
+            None => path.to_vec(),
+        };
+    }
+    let mut left: Vec<Vec<u8>> = path.split(|&b| b == b'/').rev().map(<[u8]>::to_vec).collect();
+    let mut out: Vec<u8> = if path.starts_with(b"/") { b"/".to_vec() } else { Vec::new() };
+    let mut hops = 0;
+    while let Some(part) = left.pop() {
+        match part.as_slice() {
+            b"" | b"." => continue,
+            b".." => {
+                out = side.parent(&out).to_vec();
+                continue;
+            }
+            _ => {}
+        }
+        let next = side.join(&out, &part);
+        // The last name is the thing itself, even if it is a link.
+        let link = !left.is_empty()
+            && hops < 40
+            && matches!(side.files.stat(&next), Ok(Item { kind: ItemKind::Link { .. }, .. }));
+        match link.then(|| side.files.read_link(&next)) {
+            Some(Ok(target)) => {
+                hops += 1;
+                if target.starts_with(b"/") {
+                    out = b"/".to_vec();
+                }
+                left.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
+            }
+            _ => out = next,
+        }
+    }
+    out
+}
+
+/// Whether `path` is `dir` or somewhere below it.
+fn within(side: &Side, path: &[u8], dir: &[u8]) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| {
+        rest.is_empty()
+            || dir.ends_with(b"/")
+            || rest[0] == b'/'
+            || side.disk() && rest[0] == std::path::MAIN_SEPARATOR as u8
+    })
+}
+
+impl Job {
+    pub(super) fn transfer_all(
+        &mut self,
+        mv: bool,
+        (from, sources): (&Side, &[Vec<u8>]),
+        (to, dest): (&Side, &[u8]),
+        folder: bool,
+    ) -> Flow {
+        let first = sources.first().map(|p| from.shown(p));
+        if mv && from.kind == SideKind::Archive {
+            return self.refuse(first.as_ref(), READ_ONLY_SOURCE);
+        }
+        if to.kind == SideKind::Archive {
+            return self.refuse(Some(&to.shown(dest)), READ_ONLY);
+        }
+        let ends = Ends { mv, from, to };
+        let mut total = (0, 0);
+        for source in sources {
+            self.scan(from, source, &mut total, 0)?;
+        }
+        self.progress.files_total += total.0;
+        self.progress.bytes_total = self.progress.bytes_total.saturating_add(total.1);
+
+        let into = to.is_folder(dest);
+        let make = !into && folder;
+        if make {
+            while to.files.stat(dest).is_ok() {
+                if !self.error_at(to.shown(dest), "the destination is not a directory")? {
+                    return Ok(());
+                }
+            }
+        } else if !into && !may_create(to, to.name(dest)) && to.files.stat(dest).is_err() {
+            return self.refuse(Some(&to.shown(dest)), "not a name that can be created");
+        }
+        for source in sources {
+            let name = from.name(source);
+            if (into || make) && !may_create(to, name) {
+                let why = format!("refusing the name \"{}\"", printable(name));
+                self.refuse(Some(&from.shown(source)), &why)?;
+                continue;
+            }
+            let mut target = if into || make { to.join(dest, name) } else { dest.to_vec() };
+            // Not inside a source, or the check below would come too late.
+            if make
+                && !(one_machine(from, to) && within(to, &real(to, &target), &real(from, source)))
+                && self.attempt(to, dest, || to.make_folders(dest))?.is_none()
+            {
+                continue;
+            }
+            self.transfer(ends, source, &mut target, 0)?;
+        }
+        Ok(())
+    }
+
+    fn transfer(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &mut Vec<u8>,
+        depth: usize,
+    ) -> Flow<bool> {
+        let mut renamed = false;
+        loop {
+            self.check()?;
+            match self.step(ends, source, target, &mut renamed, depth) {
+                Ok(Some(complete)) => return Ok(complete),
+                Ok(None) => {}
+                Err(Fail::Cancel) => return Err(Cancelled),
+                Err(Fail::Io(path, why)) => {
+                    if !self.error_at(path, why)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &mut Vec<u8>,
+        renamed: &mut bool,
+        depth: usize,
+    ) -> Step {
+        let Ends { from, to, .. } = ends;
+        let item = from.files.stat(source).map_err(|e| fail(from, source, e))?;
+        // Of the target itself: a link there is never gone through.
+        let existing = match to.files.stat(target) {
+            Ok(found) => Some(found.kind),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(fail(to, target, e)),
+        };
+        let is_dir = item.kind == ItemKind::Folder;
+        if one_machine(from, to) {
+            let (a, b) = (real(from, source), real(to, target));
+            if is_dir && within(to, &b, &a) {
+                return Err(fail(from, source, "cannot copy or move a directory into itself"));
+            }
+            if a == b {
+                return Err(fail(from, source, "source and target are the same file"));
+            }
+        }
+
+        // Set when the user agreed to replace the target.
+        let mut overwrite = false;
+        if let Some(old) = existing {
+            let old_dir = old == ItemKind::Folder;
+            let merge = is_dir && old_dir;
+            let mismatch = is_dir != old_dir;
+            // A name the user typed that is also taken is asked about again.
+            if *renamed || !merge {
+                if mismatch && !*renamed {
+                    let why = if old_dir {
+                        "cannot replace a directory with a file"
+                    } else {
+                        "cannot replace a file with a directory"
+                    };
+                    return Err(fail(to, target, why));
+                }
+                let mine = self.wrote(to, target);
+                match self.conflict((from, source), (to, target), mine)? {
+                    Conflict::Overwrite if mismatch => {
+                        let why = "cannot overwrite a directory with a file, or the reverse";
+                        return Err(fail(to, target, why));
+                    }
+                    Conflict::Overwrite if merge => {}
+                    Conflict::Overwrite if mine => {
+                        let why = "two of the sources have this name; rename or skip one";
+                        return Err(fail(to, target, why));
+                    }
+                    Conflict::Overwrite => overwrite = true,
+                    Conflict::Skip => {
+                        self.skipped += 1;
+                        return Ok(Some(false));
+                    }
+                    Conflict::Rename(name) => {
+                        let parent = to.parent(target).to_vec();
+                        *target = to.join(&parent, name.as_encoded_bytes());
+                        *renamed = true;
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let size = if item.kind == ItemKind::File { item.size } else { 0 };
+        self.begin(from.shown(source), to.shown(target), size);
+        if is_dir {
+            self.directory(ends, source, target, &item, existing.is_none(), depth)
+        } else {
+            self.leaf(ends, source, target, &item, overwrite)
+        }
+    }
+
+    /// Permissions for the copy of something on the other side.
+    fn mode_for(ends: Ends, item: &Item) -> Option<u32> {
+        // Set-id bits from elsewhere would mean somebody else's id here.
+        let foreign = !ends.from.disk() && ends.to.disk();
+        item.mode.map(|m| if foreign { m & 0o1777 } else { m })
+    }
+
+    fn directory(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+        absent: bool,
+        depth: usize,
+    ) -> Step {
+        let Ends { mv, from, to } = ends;
+        if depth >= DEPTH {
+            return Err(fail(from, source, "folders are nested too deeply"));
+        }
+        if mv && absent && one_machine(from, to) {
+            let mut inside = (0, 0);
+            self.scan(from, source, &mut inside, depth)?;
+            match from.files.rename(source, target, false) {
+                Ok(()) => {
+                    self.record(to, target);
+                    self.progress.files_done += inside.0;
+                    self.progress.bytes_done = self.progress.bytes_done.saturating_add(inside.1);
+                    return Ok(Some(true));
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+                Err(e) if worth_copying(from, &e) => {}
+                Err(e) => return Err(fail(from, source, e)),
+            }
+        }
+        // List before creating anything, so an unreadable folder leaves no trace.
+        let Some((names, mut complete)) = self.names(from, source)? else {
+            return Ok(Some(false));
+        };
+        if absent {
+            match to.files.make_dir(target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+                Err(e) => return Err(fail(to, target, e)),
+            }
+        }
+        for name in names {
+            if !may_create(to, &name) {
+                let why = format!("refusing the name \"{}\"", printable(&name));
+                self.refuse(Some(&from.shown(source)), &why)?;
+                complete = false;
+                continue;
+            }
+            let child = from.join(source, &name);
+            complete &= self.transfer(ends, &child, &mut to.join(target, &name), depth + 1)?;
+        }
+        // Last, because writing the contents needs write access and bumps mtime.
+        if absent && to.disk() {
+            apply_dir_meta(target, Self::mode_for(ends, item), item);
+        }
+        if mv && complete {
+            complete = self.attempt(from, source, || from.files.remove(source, true))?.is_some();
+        }
+        Ok(Some(complete))
+    }
+
+    /// Anything that is not a folder to be descended into.
+    fn leaf(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+        overwrite: bool,
+    ) -> Step {
+        let Ends { mv, from, to } = ends;
+        if item.kind == ItemKind::Other {
+            return Err(fail(
+                from,
+                source,
+                "special files (pipes, sockets, devices) are not copied",
+            ));
+        }
+        if mv && one_machine(from, to) {
+            match from.files.rename(source, target, overwrite) {
+                Ok(()) => {
+                    self.record(to, target);
+                    self.progress.files_done += 1;
+                    if item.kind == ItemKind::File {
+                        self.progress.bytes_done =
+                            self.progress.bytes_done.saturating_add(item.size);
+                    }
+                    self.tick();
+                    return Ok(Some(true));
+                }
+                Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+                Err(e) if worth_copying(from, &e) => {}
+                Err(e) => return Err(fail(from, source, e)),
+            }
+        }
+        let before = self.progress.bytes_done;
+        let temp = match item.kind {
+            ItemKind::Link { .. } => self.copy_link(ends, source, target),
+            _ => self.copy_data(ends, source, target, item),
+        };
+        // What did not arrive is not counted.
+        let mut temp = temp.inspect_err(|_| self.progress.bytes_done = before)?;
+        self.check()?;
+        match to.files.rename(&temp.path, target, overwrite) {
+            Ok(()) => temp.keep = true,
+            Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => {
+                self.progress.bytes_done = before;
+                return Ok(None);
+            }
+            Err(e) => return Err(fail(to, target, e)),
+        }
+        self.record(to, target);
+        self.progress.files_done += 1;
+        self.tick();
+        if !mv {
+            return Ok(Some(true));
+        }
+        let removed = self.attempt(from, source, || {
+            let now = from.files.stat(source)?;
+            if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
+                return Err(io::Error::other("source changed while being moved; it was kept"));
+            }
+            from.files.remove(source, false)
+        })?;
+        Ok(Some(removed.is_some()))
+    }
+
+    fn copy_link<'a>(
+        &mut self,
+        Ends { from, to, .. }: Ends<'a>,
+        source: &[u8],
+        target: &[u8],
+    ) -> Result<Temp<'a>, Fail> {
+        let leads_to = from.files.read_link(source).map_err(|e| fail(from, source, e))?;
+        loop {
+            self.check()?;
+            let path = temp_beside(to.disk(), target);
+            let mut temp = Temp { side: to, path, keep: false };
+            match to.files.make_link(&temp.path, &leads_to) {
+                Ok(()) => return Ok(temp),
+                // Someone else's file: leave it alone.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => temp.keep = true,
+                Err(e) => return Err(fail(to, target, e)),
+            }
+        }
+    }
+
+    /// Copy a file's content into a new temporary file beside `target`.
+    fn copy_data<'a>(
+        &mut self,
+        ends: Ends<'a>,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+    ) -> Result<Temp<'a>, Fail> {
+        let Ends { mv, from, to } = ends;
+        let new = NewFile { mode: Self::mode_for(ends, item), modified: item.modified };
+        let start = self.progress.bytes_done;
+        loop {
+            let content = from.files.read(source).map_err(|e| fail(from, source, e))?;
+            let path = temp_beside(to.disk(), target);
+            let mut temp = Temp { side: to, path, keep: false };
+            let mut watched = Watched { content, job: self, start, read: 0, failed: None };
+            let written = to.files.write(&temp.path, &mut watched, new);
+            let (read, failed) = (watched.read, watched.failed);
+            self.check()?;
+            if let Some(why) = failed {
+                return Err(fail(from, source, why));
+            }
+            match written {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && read == 0 => {
+                    temp.keep = true;
+                    continue;
+                }
+                Err(e) => return Err(fail(to, target, e)),
+            }
+            if read < item.size {
+                return Err(fail(from, source, "the file did not arrive whole"));
+            }
+            if mv {
+                // The source is about to go: make sure the copy is all there.
+                let arrived = to.files.stat(&temp.path).map_err(|e| fail(to, target, e))?;
+                if arrived.size != read {
+                    return Err(fail(to, target, "the file did not arrive whole"));
+                }
+                flush(to, &temp.path).map_err(|e| fail(to, target, e))?;
+            }
+            return Ok(temp);
+        }
+    }
+
+    fn record(&mut self, to: &Side, target: &[u8]) {
+        if cfg!(any(windows, target_os = "macos")) && to.disk() {
+            self.written.insert(to.shown(target).to_string_lossy().to_lowercase());
+        }
+    }
+
+    /// Whether this job wrote `target`, or a folder it is in.
+    fn wrote(&self, to: &Side, target: &[u8]) -> bool {
+        !self.written.is_empty()
+            && to
+                .shown(target)
+                .ancestors()
+                .any(|a| self.written.contains(&a.to_string_lossy().to_lowercase()))
+    }
+}
+
+/// Force a new file on the local disk out of the cache. Other sides have no way.
+fn flush(side: &Side, path: &[u8]) -> io::Result<()> {
+    if !side.disk() {
+        return Ok(());
+    }
+    let path = std::path::PathBuf::from(crate::files::os_string(path)?);
+    let mut options = File::options();
+    // Windows flushes only what is open for writing.
+    options.read(true).write(cfg!(windows));
+    match options.open(path) {
+        Ok(file) => file.sync_all(),
+        // A copy that may not be read or written cannot be flushed either.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Best effort: some filesystems have no permissions or times to set.
+fn apply_dir_meta(path: &[u8], mode: Option<u32>, source: &Item) {
+    let Ok(path) = crate::files::os_string(path).map(std::path::PathBuf::from) else { return };
+    if let (Some(time), Ok(dir)) = (source.modified, File::open(&path)) {
+        let _ = dir.set_modified(time);
+    }
+    if let Some(mode) = mode {
+        set_mode(&path, mode);
+    }
+}

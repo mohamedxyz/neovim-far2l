@@ -1,0 +1,582 @@
+use super::*;
+use crate::files::{Disk, Item, NewFile};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
+use tempfile::TempDir;
+
+#[derive(Clone)]
+enum Node {
+    Folder,
+    File(Vec<u8>, u32),
+    Link(Vec<u8>),
+}
+
+#[derive(Default)]
+struct State {
+    nodes: BTreeMap<Vec<u8>, Node>,
+    /// Extra things a folder claims to hold, as a hostile side may.
+    claims: Vec<(Vec<u8>, Item)>,
+    /// How many times each operation on each path fails.
+    failures: Vec<(&'static str, Vec<u8>, u32)>,
+    delay: Duration,
+    panics: bool,
+}
+
+/// A machine or an archive in memory.
+#[derive(Default)]
+struct Memory(Arc<Mutex<State>>);
+
+struct Slow(io::Cursor<Vec<u8>>, Duration, bool);
+
+impl Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        thread::sleep(self.1);
+        // Fail half way, when told to.
+        if self.2 && self.0.position() > 0 {
+            return Err(io::Error::other("the line dropped"));
+        }
+        let most = buf.len().min(1024);
+        self.0.read(&mut buf[..most])
+    }
+}
+
+fn item(name: &[u8], node: &Node) -> Item {
+    let (kind, size, mode) = match node {
+        Node::Folder => (ItemKind::Folder, 0, 0o755),
+        Node::File(data, mode) => (ItemKind::File, data.len() as u64, *mode),
+        Node::Link(_) => (ItemKind::Link { to_folder: false }, 0, 0o777),
+    };
+    Item {
+        name: name.to_vec(),
+        kind,
+        size,
+        modified: None,
+        mode: Some(mode),
+        owner: String::new(),
+        group: String::new(),
+    }
+}
+
+impl Memory {
+    fn with(nodes: &[(&str, Node)]) -> Memory {
+        let memory = Memory::default();
+        let mut state = memory.0.lock().unwrap();
+        state.nodes.insert(b"/".to_vec(), Node::Folder);
+        for (path, node) in nodes {
+            state.nodes.insert(path.as_bytes().to_vec(), node.clone());
+        }
+        drop(state);
+        memory
+    }
+
+    fn fail(&self, op: &'static str, path: &str, times: u32) {
+        self.0.lock().unwrap().failures.push((op, path.into(), times));
+    }
+
+    fn trip(state: &mut State, op: &str, path: &[u8]) -> io::Result<()> {
+        for (what, at, times) in &mut state.failures {
+            if *what == op && at == path && *times > 0 {
+                *times -= 1;
+                return Err(io::Error::other(format!("{op} failed")));
+            }
+        }
+        Ok(())
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.0.lock().unwrap().nodes.contains_key(path.as_bytes())
+    }
+
+    fn data(&self, path: &str) -> Vec<u8> {
+        match &self.0.lock().unwrap().nodes[path.as_bytes()] {
+            Node::File(data, _) => data.clone(),
+            _ => panic!("{path} is not a file"),
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let state = self.0.lock().unwrap();
+        state.nodes.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect()
+    }
+}
+
+fn child<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+    let rest = path.strip_prefix(dir)?;
+    let rest = if dir.ends_with(b"/") { rest } else { rest.strip_prefix(b"/")? };
+    (!rest.is_empty() && !rest.contains(&b'/')).then_some(rest)
+}
+
+impl Files for Memory {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        let mut state = self.0.lock().unwrap();
+        Self::trip(&mut state, "list", dir)?;
+        let real = state.nodes.iter().filter_map(|(p, n)| child(dir, p).map(|name| item(name, n)));
+        let claimed = state.claims.iter().filter(|c| c.0 == dir).map(|c| c.1.clone());
+        Ok(real.chain(claimed).collect())
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        let state = self.0.lock().unwrap();
+        assert!(!state.panics, "as asked");
+        let node = state.nodes.get(path).ok_or(io::Error::from(ErrorKind::NotFound))?;
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        Ok(item(name, node))
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        let mut state = self.0.lock().unwrap();
+        Self::trip(&mut state, "read", path)?;
+        let drops = Self::trip(&mut state, "read half", path).is_err();
+        match state.nodes.get(path) {
+            Some(Node::File(data, _)) => {
+                Ok(Box::new(Slow(io::Cursor::new(data.clone()), state.delay, drops)))
+            }
+            _ => Err(ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        match self.0.lock().unwrap().nodes.get(path) {
+            Some(Node::Link(target)) => Ok(target.clone()),
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    fn write(&self, path: &[u8], content: &mut dyn Read, new: NewFile) -> io::Result<()> {
+        if self.0.lock().unwrap().nodes.contains_key(path) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let mut data = Vec::new();
+        content.read_to_end(&mut data)?;
+        let mut state = self.0.lock().unwrap();
+        let mode = new.mode.unwrap_or(0o644);
+        state.nodes.insert(path.to_vec(), Node::File(data, mode));
+        Ok(())
+    }
+
+    fn make_dir(&self, path: &[u8]) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if state.nodes.contains_key(path) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        state.nodes.insert(path.to_vec(), Node::Folder);
+        Ok(())
+    }
+
+    fn make_link(&self, path: &[u8], target: &[u8]) -> io::Result<()> {
+        self.0.lock().unwrap().nodes.insert(path.to_vec(), Node::Link(target.to_vec()));
+        Ok(())
+    }
+
+    fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        Self::trip(&mut state, "remove", path)?;
+        if is_dir && state.nodes.keys().any(|p| child(path, p).is_some()) {
+            return Err(ErrorKind::DirectoryNotEmpty.into());
+        }
+        state.nodes.remove(path).map(drop).ok_or(ErrorKind::NotFound.into())
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        Self::trip(&mut state, "rename", from)?;
+        if !replace && state.nodes.contains_key(to) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        let below = [from, b"/"].concat();
+        let moved: Vec<Vec<u8>> =
+            state.nodes.keys().filter(|p| *p == from || p.starts_with(&below)).cloned().collect();
+        if moved.is_empty() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        for old in moved {
+            let node = state.nodes.remove(&old).unwrap();
+            state.nodes.insert([to, &old[from.len()..]].concat(), node);
+        }
+        Ok(())
+    }
+}
+
+/// `ssh://h/...` is the machine, `arc:/...` the archive, the rest the disk.
+struct World {
+    machine: Arc<Memory>,
+    archive: Arc<Memory>,
+    disk: TempDir,
+}
+
+impl World {
+    fn new(nodes: &[(&str, Node)]) -> World {
+        World {
+            machine: Arc::new(Memory::with(nodes)),
+            archive: Arc::new(Memory::with(nodes)),
+            disk: TempDir::new().unwrap(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.disk.path().join(name)
+    }
+
+    fn start(&self, request: JobRequest) -> (Receiver<JobEvent>, Arc<AtomicBool>) {
+        let (machine, archive) = (self.machine.clone(), self.archive.clone());
+        let open = move |path: &Path| -> Opened {
+            let text = path.to_str().unwrap();
+            let (files, kind, base, inner): (Arc<dyn Files>, _, _, _) =
+                if let Some(rest) = text.strip_prefix("ssh://h") {
+                    let rest = format!("/{}", rest.trim_matches('/'));
+                    (machine.clone(), SideKind::Machine, "ssh://h", rest)
+                } else if let Some(rest) = text.strip_prefix("arc:") {
+                    let rest = format!("/{}", rest.trim_matches('/'));
+                    (archive.clone(), SideKind::Archive, "arc:", rest)
+                } else {
+                    (Arc::new(Disk), SideKind::Disk, "", text.to_owned())
+                };
+            Ok((Side { files, kind, base: base.into() }, inner.into_bytes()))
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_on(open, request, tx, cancel.clone());
+        (rx, cancel)
+    }
+
+    /// Run to the end, answering questions as told.
+    fn run(
+        &self,
+        request: JobRequest,
+        conflicts: &[ConflictReply],
+        errors: &[ErrorReply],
+    ) -> Report {
+        let (rx, _) = self.start(request);
+        finish(rx, conflicts, errors)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Report {
+    conflicts: usize,
+    errors: Vec<String>,
+    cancelled: bool,
+    skipped: u64,
+    progress: Progress,
+}
+
+fn finish(rx: Receiver<JobEvent>, conflicts: &[ConflictReply], errors: &[ErrorReply]) -> Report {
+    let mut report = Report::default();
+    let mut conflicts = conflicts.iter();
+    let mut errors = errors.iter();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)).expect("the job went quiet") {
+            JobEvent::Progress(_, progress) => report.progress = progress,
+            JobEvent::Conflict { reply, .. } => {
+                report.conflicts += 1;
+                let answer = conflicts.next().cloned().unwrap_or(ConflictReply::Cancel);
+                reply.send(answer).unwrap();
+            }
+            JobEvent::Error { message, reply, .. } => {
+                report.errors.push(message);
+                reply.send(errors.next().copied().unwrap_or(ErrorReply::Skip)).unwrap();
+            }
+            JobEvent::Done { cancelled, skipped, moved, .. } => {
+                assert!(moved.is_empty());
+                report.cancelled = cancelled;
+                report.skipped = skipped;
+                return report;
+            }
+        }
+    }
+}
+
+fn file(text: &str) -> Node {
+    Node::File(text.into(), 0o644)
+}
+
+fn copy(source: impl Into<PathBuf>, dest: impl Into<PathBuf>) -> JobRequest {
+    JobRequest::Copy { sources: vec![source.into()], dest: dest.into() }
+}
+
+fn moving(source: impl Into<PathBuf>, dest: impl Into<PathBuf>) -> JobRequest {
+    JobRequest::Move { sources: vec![source.into()], dest: dest.into() }
+}
+
+fn tree() -> Vec<(&'static str, Node)> {
+    vec![
+        ("/d", Node::Folder),
+        ("/d/sub", Node::Folder),
+        ("/d/sub/a", file("alpha")),
+        ("/d/run", Node::File(b"#!".to_vec(), 0o4755)),
+        ("/d/link", Node::Link(b"sub/a".to_vec())),
+    ]
+}
+
+/// Every name below a disk folder.
+fn names(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        out.push(entry.file_name().into_string().unwrap());
+        if entry.file_type().unwrap().is_dir() {
+            let name = entry.file_name().into_string().unwrap();
+            out.extend(names(&entry.path()).into_iter().map(|n| format!("{name}/{n}")));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tree_comes_over_with_links_as_links_and_no_set_id() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new(&tree());
+    let report = world.run(copy("ssh://h/d", world.disk.path()), &[], &[]);
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert!(!report.cancelled);
+    assert_eq!((report.progress.files_done, report.progress.files_total), (3, 3));
+    assert_eq!((report.progress.bytes_done, report.progress.bytes_total), (7, 7));
+    let d = world.path("d");
+    assert_eq!(names(&d), ["link", "run", "sub", "sub/a"]);
+    assert_eq!(fs::read_link(d.join("link")).unwrap(), Path::new("sub/a"));
+    let mode = fs::metadata(d.join("run")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+    assert!(world.machine.has("/d/sub/a"));
+}
+
+#[test]
+fn a_move_deletes_only_what_arrived() {
+    let world = World::new(&[]);
+    fs::create_dir(world.path("d")).unwrap();
+    fs::write(world.path("d/a"), "alpha").unwrap();
+    fs::write(world.path("d/b"), "beta").unwrap();
+    let report = world.run(moving(world.path("d"), "ssh://h/"), &[], &[]);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(world.machine.data("/d/a"), b"alpha");
+    assert!(!world.path("d").exists());
+
+    // A file that fails half way stays at the source, and leaves nothing behind.
+    world.machine.fail("read half", "/d/a", 1);
+    let long = "x".repeat(3000);
+    world.machine.0.lock().unwrap().nodes.insert(b"/d/a".to_vec(), file(&long));
+    let report = world.run(moving("ssh://h/d", world.disk.path()), &[], &[ErrorReply::Skip]);
+    assert_eq!(report.errors, ["the line dropped"]);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(names(&world.path("d")), ["b"]);
+    assert_eq!(world.machine.paths(), ["/", "/d", "/d/a"]);
+    assert_eq!(report.progress.bytes_done, 4);
+}
+
+#[test]
+fn retry_tries_again_and_cancel_stops() {
+    let world = World::new(&[("/a", file("alpha"))]);
+    world.machine.fail("read", "/a", 1);
+    let report = world.run(copy("ssh://h/a", world.disk.path()), &[], &[ErrorReply::Retry]);
+    assert_eq!((report.errors.len(), report.skipped), (1, 0));
+    assert_eq!(fs::read(world.path("a")).unwrap(), b"alpha");
+
+    world.machine.fail("read", "/a", 1);
+    let report = world.run(copy("ssh://h/a", world.path("b")), &[], &[ErrorReply::Cancel]);
+    assert!(report.cancelled);
+    assert_eq!(names(world.disk.path()), ["a"]);
+}
+
+#[test]
+fn cancel_stops_in_the_middle_of_a_file() {
+    let world = World::new(&[]);
+    let big = Node::File(vec![7; 1 << 20], 0o644);
+    world.machine.0.lock().unwrap().nodes.insert(b"/big".to_vec(), big);
+    world.machine.0.lock().unwrap().delay = Duration::from_millis(10);
+    let (rx, cancel) = world.start(copy("ssh://h/big", world.disk.path()));
+    while !matches!(rx.recv().unwrap(), JobEvent::Progress(_, p) if p.file_done > 0) {}
+    cancel.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let report = finish(rx, &[], &[]);
+    assert!(report.cancelled);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(names(world.disk.path()).is_empty());
+}
+
+#[test]
+fn names_that_lead_elsewhere_are_refused() {
+    let world = World::new(&[("/d", Node::Folder), ("/d/good", file("ok"))]);
+    let evil: [&[u8]; 6] = [b"", b".", b"..", b"../out", b"/etc/x", b"a\0b"];
+    for name in evil {
+        let claim = item(name, &file("evil"));
+        world.machine.0.lock().unwrap().claims.push((b"/d".to_vec(), claim));
+    }
+    fs::create_dir(world.path("into")).unwrap();
+    let report = world.run(copy("ssh://h/d", world.path("into")), &[], &[]);
+    assert_eq!(report.errors.len(), evil.len());
+    assert!(report.errors.iter().all(|e| e.starts_with("refusing the name")));
+    assert_eq!(names(world.disk.path()), ["into", "into/d", "into/d/good"]);
+
+    // Moving keeps the folder that could not all be taken.
+    let report = world.run(moving("ssh://h/d", world.path("moved")), &[], &[]);
+    assert_eq!(report.skipped, evil.len() as u64);
+    assert!(world.machine.has("/d"));
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_written_through_a_link_that_was_copied() {
+    let world = World::new(&[("/d", Node::Folder)]);
+    let outside = world.path("outside");
+    fs::create_dir(&outside).unwrap();
+    let target = outside.to_str().unwrap().as_bytes().to_vec();
+    {
+        let mut state = world.machine.0.lock().unwrap();
+        state.nodes.insert(b"/d/a".to_vec(), Node::Link(target));
+        // The same name again, now said to be a folder with a file in it.
+        state.claims.push((b"/d".to_vec(), item(b"a", &Node::Folder)));
+        state.claims.push((b"/d/a".to_vec(), item(b"passwd", &file("x"))));
+    }
+    let report = world.run(copy("ssh://h/d", world.path("got")), &[ConflictReply::Skip], &[]);
+    assert!(!report.cancelled, "{report:?}");
+    assert!(names(&outside).is_empty());
+    assert!(world.path("got/a").is_symlink());
+}
+
+#[test]
+fn conflicts_are_asked_and_obeyed() {
+    let nodes = [("/a", file("new a")), ("/b", file("new b")), ("/c", file("new c"))];
+    let world = World::new(&nodes);
+    for name in ["a", "b", "c"] {
+        fs::write(world.path(name), "old").unwrap();
+    }
+    let sources = ["ssh://h/a", "ssh://h/b", "ssh://h/c"].map(PathBuf::from).to_vec();
+    let request = JobRequest::Copy { sources, dest: world.disk.path().into() };
+    let answers = [
+        ConflictReply::Skip,
+        ConflictReply::Rename("..".into()),
+        ConflictReply::Rename("b2".into()),
+        ConflictReply::OverwriteAll,
+    ];
+    let report = world.run(request, &answers, &[]);
+    assert_eq!((report.conflicts, report.skipped), (4, 1));
+    let read = |n| fs::read_to_string(world.path(n)).unwrap();
+    assert_eq!(
+        (read("a"), read("b"), read("b2"), read("c")),
+        ("old".into(), "old".into(), "new b".into(), "new c".into())
+    );
+    assert_eq!(names(world.disk.path()), ["a", "b", "b2", "c"]);
+
+    // A file cannot take a folder's place.
+    fs::remove_file(world.path("a")).unwrap();
+    fs::create_dir(world.path("a")).unwrap();
+    let report = world.run(copy("ssh://h/a", world.disk.path()), &[], &[]);
+    assert_eq!(report.errors, ["cannot replace a directory with a file"]);
+}
+
+#[test]
+fn destinations_follow_the_local_rules() {
+    let world = World::new(&[("/a", file("alpha")), ("/d", Node::Folder)]);
+    // A new name, a folder to be made for a slash, and one that is there.
+    world.run(copy("ssh://h/a", "ssh://h/b"), &[], &[]);
+    world.run(copy("ssh://h/a", "ssh://h/new/deep/"), &[], &[]);
+    world.run(copy("ssh://h/a", "ssh://h/d"), &[], &[]);
+    assert_eq!(world.machine.data("/b"), b"alpha");
+    assert_eq!(world.machine.data("/new/deep/a"), b"alpha");
+    assert_eq!(world.machine.data("/d/a"), b"alpha");
+
+    let sources = vec!["ssh://h/a".into(), "ssh://h/b".into()];
+    let report = world.run(JobRequest::Copy { sources, dest: "ssh://h/d/a".into() }, &[], &[]);
+    assert_eq!(report.errors, ["the destination is not a directory"]);
+}
+
+#[test]
+fn a_folder_does_not_go_into_itself() {
+    let mut nodes = tree();
+    nodes.push(("/door", Node::Link(b"d".to_vec())));
+    let world = World::new(&nodes);
+    let before = world.machine.paths();
+    for dest in ["ssh://h/d/sub/", "ssh://h/door/sub/x", "ssh://h/d/new/"] {
+        let report = world.run(copy("ssh://h/d", dest), &[], &[]);
+        assert_eq!(report.errors, ["cannot copy or move a directory into itself"], "{dest}");
+    }
+    let report = world.run(moving("ssh://h/d/run", "ssh://h/d"), &[], &[]);
+    assert_eq!(report.errors, ["source and target are the same file"]);
+    assert_eq!(world.machine.paths(), before);
+}
+
+#[test]
+fn moving_on_one_machine_renames() {
+    let world = World::new(&tree());
+    world.machine.fail("read", "/d/sub/a", 1);
+    world.machine.0.lock().unwrap().nodes.insert(b"/to".to_vec(), Node::Folder);
+    let report = world.run(moving("ssh://h/d", "ssh://h/to"), &[], &[]);
+    assert!(report.errors.is_empty(), "nothing is read");
+    assert_eq!(world.machine.data("/to/d/sub/a"), b"alpha");
+    assert!(!world.machine.has("/d"));
+    assert_eq!(report.progress.files_done, 3);
+}
+
+#[test]
+fn archives_are_only_read() {
+    let world = World::new(&tree());
+    let out = world.run(moving("arc:/d", world.disk.path()), &[], &[]);
+    assert_eq!(out.errors, [READ_ONLY_SOURCE]);
+    assert!(names(world.disk.path()).is_empty());
+    fs::write(world.path("f"), "").unwrap();
+    let into = world.run(copy(world.path("f"), "arc:/d"), &[], &[]);
+    assert_eq!(into.errors, [READ_ONLY]);
+    let wipe = world.run(JobRequest::Wipe { paths: vec!["arc:/d".into()] }, &[], &[]);
+    assert_eq!(wipe.errors, [READ_ONLY]);
+    let out = world.run(copy("arc:/d", world.disk.path()), &[], &[]);
+    assert!(out.errors.is_empty());
+    assert_eq!(fs::read(world.path("d/sub/a")).unwrap(), b"alpha");
+}
+
+#[test]
+fn wipe_deletes_links_and_not_what_they_lead_to() {
+    let mut nodes = tree();
+    nodes.push(("/keep", Node::Folder));
+    nodes.push(("/keep/me", file("me")));
+    nodes.push(("/d/away", Node::Link(b"/keep".to_vec())));
+    let world = World::new(&nodes);
+    let trash = world.run(JobRequest::Trash { paths: vec!["ssh://h/d".into()] }, &[], &[]);
+    assert_eq!(trash.errors, [NO_TRASH]);
+    world.machine.fail("remove", "/d/run", 1);
+    let wipe = world.run(JobRequest::Wipe { paths: vec!["ssh://h/d".into()] }, &[], &[]);
+    assert_eq!(wipe.errors, ["remove failed"]);
+    assert_eq!(world.machine.paths(), ["/", "/d", "/d/run", "/keep", "/keep/me"]);
+    assert_eq!(wipe.progress.files_total, 4);
+}
+
+#[test]
+fn a_panic_still_ends_the_job() {
+    let world = World::new(&[("/a", file("alpha"))]);
+    world.machine.0.lock().unwrap().panics = true;
+    let report = world.run(copy("ssh://h/a", world.disk.path()), &[], &[]);
+    assert!(report.cancelled);
+    assert_eq!(report.errors, ["the job failed unexpectedly"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_to_disk_keeps_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new(&[]);
+    fs::create_dir(world.path("d")).unwrap();
+    fs::write(world.path("d/a"), "alpha").unwrap();
+    fs::set_permissions(world.path("d/a"), fs::Permissions::from_mode(0o4700)).unwrap();
+    fs::set_permissions(world.path("d"), fs::Permissions::from_mode(0o500)).unwrap();
+    let report = world.run(copy(world.path("d"), world.path("e")), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    let mode = |n| fs::metadata(world.path(n)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((mode("e/a"), mode("e")), (0o4700, 0o500));
+
+    let report = world.run(moving(world.path("e"), world.path("f")), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(!world.path("e").exists() && world.path("f/a").exists());
+}
+
+#[test]
+fn names_windows_would_twist_are_known() {
+    for bad in ["a\\b", "c:d", "NUL", "com1.txt", "x.", "x ", "Con .log", "a?b"] {
+        assert!(!windows_name(bad.as_bytes()), "{bad}");
+    }
+    for good in ["a", "console", "com10", ".x", "lpt"] {
+        assert!(windows_name(good.as_bytes()), "{good}");
+    }
+}
