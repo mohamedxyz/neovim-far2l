@@ -1611,3 +1611,33 @@ fn a_name_like_an_option_is_not_taken_for_one() {
     app.wait("║");
     app.quit();
 }
+
+#[test]
+fn a_folder_that_goes_while_a_name_is_typed_is_still_the_one_meant() {
+    let mut app = App::start_with(&[], |root| fs::create_dir(root.join("left/sub")).unwrap());
+    let sub = app.path("left/sub");
+    for (key, asked) in [(F7, "Create the folder"), ("\x1b[1;2S", "File to edit")] {
+        app.send("\x1b[H");
+        app.send(DOWN);
+        app.send("\r");
+        app.until("inside", || left_title(&app).contains("sub"));
+        app.send(key);
+        app.wait(asked);
+        fs::remove_dir_all(&sub).unwrap();
+        app.until("the panel to leave", || !left_title(&app).contains("sub"));
+        app.send("new\r");
+        if key == F7 {
+            app.until("the folder", || sub.join("new").is_dir());
+            assert!(!app.path("left/new").exists());
+            fs::remove_dir(sub.join("new")).unwrap();
+            app.send("\x1b[H");
+            app.send("\x12");
+        } else {
+            // Neovim names what it edits at the top.
+            app.wait("sub/new");
+            app.send(F10);
+            app.wait("5Copy");
+        }
+    }
+    app.quit();
+}

@@ -80,8 +80,9 @@ enum Ask {
     Info,
     /// The button that means yes.
     Quit(usize),
-    MakeFolder,
-    EditNew,
+    /// Both with the folder shown when they were asked, which the name is from.
+    MakeFolder(PathBuf),
+    EditNew(PathBuf),
     Transfer {
         sources: Vec<PathBuf>,
         dest: PathBuf,
@@ -838,8 +839,10 @@ impl App {
             Command::UserMenu => self.user_menu(),
             Command::View => self.open_current(true),
             Command::Edit => self.open_current(false),
-            Command::EditNew => self
-                .ask(Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]), Ask::EditNew),
+            Command::EditNew => {
+                let dialog = Dialog::input("Editor", "File to edit:", "", &["OK", "Cancel"]);
+                self.ask(dialog, Ask::EditNew(self.panel().dir.clone()));
+            }
             Command::Open => {
                 if let Some(entry) = self.panel().current() {
                     let path = self.panel().dir.join(&entry.name);
@@ -854,7 +857,7 @@ impl App {
             Command::Move => self.ask_transfer(true),
             Command::MakeFolder => self.ask(
                 Dialog::input("Make folder", "Create the folder", "", &["OK", "Cancel"]),
-                Ask::MakeFolder,
+                Ask::MakeFolder(self.panel().dir.clone()),
             ),
             Command::Delete => self.ask_delete(false),
             Command::Wipe => self.ask_delete(true),
@@ -995,16 +998,16 @@ impl App {
         match ask {
             Ask::Info | Ask::Unsent(_) => {}
             Ask::Quit(yes) => self.quit = matches!(answer, Some((button, _)) if button == yes),
-            Ask::MakeFolder => {
+            Ask::MakeFolder(dir) => {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
-                    self.make_folder(&name);
+                    self.make_folder(&dir, &name);
                 }
             }
-            Ask::EditNew => {
+            Ask::EditNew(dir) => {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
-                    let path = self.resolve(&name);
+                    let path = resolve_from(&dir, &name);
                     // Neovim is only given files that it can write.
                     if nfar_vfs::is_virtual(&path) {
                         let why = "This only works in folders on this computer.";
@@ -1177,8 +1180,8 @@ impl App {
         self.ask(dialog, Ask::Delete { paths, wipe });
     }
 
-    fn make_folder(&mut self, name: &str) {
-        let path = self.resolve(name);
+    fn make_folder(&mut self, dir: &Path, name: &str) {
+        let path = resolve_from(dir, name);
         if nfar_vfs::is_virtual(&path) {
             return self.make_folder_elsewhere(path);
         }
@@ -1385,14 +1388,9 @@ impl App {
         panel::rows(panel_areas(self.area())[side.index()].height)
     }
 
+    /// A typed path, as seen from the panel's folder.
     fn resolve(&self, text: &str) -> PathBuf {
-        if let Some(root) = drive_root(text) {
-            return root;
-        }
-        if text.starts_with("ssh://") {
-            return normalize(Path::new(text));
-        }
-        normalize(&self.panel().dir.join(expand_home(text)))
+        resolve_from(&self.panel().dir, text)
     }
 
     fn toggle_and_step(&mut self, delta: isize) {
@@ -1692,6 +1690,17 @@ impl App {
             drives.iter().map(|d| format!("&{}", display_name(d.as_os_str()))).collect();
         self.overlay = Some(Overlay::Drives(ListMenu::new("Drive", &titles), side, drives));
     }
+}
+
+/// A typed path, as seen from `dir`.
+fn resolve_from(dir: &Path, text: &str) -> PathBuf {
+    if let Some(root) = drive_root(text) {
+        return root;
+    }
+    if text.starts_with("ssh://") {
+        return normalize(Path::new(text));
+    }
+    normalize(&dir.join(expand_home(text)))
 }
 
 fn sources(request: &JobRequest) -> &[PathBuf] {
