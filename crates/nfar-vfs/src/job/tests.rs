@@ -15,6 +15,10 @@ enum Node {
     Link(Vec<u8>),
 }
 
+/// The folder listed, the listings to let by, the one above it to replace and
+/// what the link there leads to.
+type SwapAbove = (Vec<u8>, u32, Vec<u8>, Vec<u8>);
+
 #[derive(Default)]
 struct State {
     nodes: BTreeMap<Vec<u8>, Node>,
@@ -30,7 +34,7 @@ struct State {
     swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
     /// The same, for a folder above the one listed: what is listed, after how
     /// many times, and the folder that becomes a link to another.
-    swaps_above: Vec<(Vec<u8>, u32, Vec<u8>, Vec<u8>)>,
+    swaps_above: Vec<SwapAbove>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
     /// How many times something has been asked about.
