@@ -5,6 +5,7 @@
 mod archive;
 mod files;
 mod job;
+mod names;
 mod place;
 mod sftp;
 
@@ -81,7 +82,11 @@ impl Vfs {
     /// Like `nfar_fs::read_dir`: with `..` first, folders before files is up to `sort`.
     pub fn read_dir(&self, dir: &Path, hidden: bool) -> Result<Vec<FileEntry>> {
         let (files, inner) = self.files(dir)?;
-        files::read_dir(&*files, &inner, hidden)
+        let mut entries = files::read_dir(&*files, &inner, hidden)?;
+        if cfg!(windows) && is_virtual(dir) {
+            entries.iter_mut().for_each(|e| names::guard(&mut e.name));
+        }
+        Ok(entries)
     }
 
     /// The home folder on a machine, as `ssh://…`. `target` is what `ssh` takes:
@@ -119,7 +124,11 @@ impl Vfs {
 
     /// Whatever is behind a path, and the path in there.
     fn files(&self, path: &Path) -> Result<(Arc<dyn Files>, Vec<u8>)> {
-        Ok(match Place::of(path) {
+        let place = Place::of(path);
+        if cfg!(windows) && place != Place::Local && names::is_guarded(path.as_os_str()) {
+            anyhow::bail!(names::REFUSED);
+        }
+        Ok(match place {
             Place::Local => (Arc::new(files::Disk), path.as_os_str().as_encoded_bytes().to_vec()),
             Place::Archive { file, inner } => (self.archives.open(&file)?, inner),
             Place::Machine { target, path } => (self.machines.connect(&target)?, path),

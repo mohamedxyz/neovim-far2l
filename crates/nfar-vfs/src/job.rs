@@ -12,6 +12,7 @@ mod transfer;
 
 use crate::Vfs;
 use crate::files::{Files, ItemKind, is_plain_name, join, parent};
+use crate::names;
 use crate::place::Place;
 use nfar_core::{
     ConflictReply, ErrorReply, JobEvent, JobId, JobKind, JobRequest, Progress, text::display_name,
@@ -298,6 +299,10 @@ impl Job {
                 while self.error_at(path.clone(), &why)? {}
                 continue;
             };
+            if cfg!(windows) && crate::is_virtual(dir) && names::is_guarded(name) {
+                while self.error_at(path.clone(), names::REFUSED)? {}
+                continue;
+            }
             let name = name.as_encoded_bytes();
             if last.as_deref() != Some(dir) {
                 let opened = loop {
