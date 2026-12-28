@@ -13,6 +13,7 @@ nfar-git.workspace = true
 nfar-preview.workspace = true
 nfar-fs.workspace = true
 nfar-ui.workspace = true
+nfar-vfs.workspace = true
 nfar-nvim.workspace = true
 nfar-term.workspace = true
 anyhow.workspace = true

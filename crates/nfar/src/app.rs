@@ -1,4 +1,5 @@
 mod editor;
+mod elsewhere;
 mod find;
 mod git;
 mod project;
@@ -19,10 +20,10 @@ use crossterm::{
 };
 use editor::Editor;
 use nfar_core::{
-    CellGrid, Command, ConflictReply, CursorShape, ErrorReply, JobEvent, JobKind, JobRequest,
-    PanelState, Progress, Side, text::display_name,
+    CellGrid, Command, ConflictReply, CursorShape, ErrorReply, FileEntry, JobEvent, JobKind,
+    JobRequest, PanelState, Progress, Side, text::display_name,
 };
-use nfar_fs::{JobHandle, OpensAs, Renames, Watcher};
+use nfar_fs::{OpensAs, Renames, Watcher};
 use nfar_git::Git;
 use nfar_nvim::{Nvim, NvimConfig, StartAt, Status};
 use nfar_state::{PanelMemory, State};
@@ -31,6 +32,7 @@ use nfar_ui::{
     Dialog, DialogResult, Form, FormResult, InputLine, ListMenu, ListResult, MenuResult, Picker,
     ScreenView, TopMenu, draw_grid, draw_screen, keybar, panel, screen::panel_areas,
 };
+use nfar_vfs::Vfs;
 use ratatui::{
     DefaultTerminal,
     layout::{Position, Rect, Size},
@@ -65,6 +67,8 @@ enum AppEvent {
     Found,
     /// Git has.
     Git,
+    /// Something in an archive or on another machine is done.
+    Elsewhere(elsewhere::Report),
     /// Neovim or the shell has something new to show.
     Wake,
 }
@@ -100,6 +104,7 @@ enum Ask {
         select: bool,
     },
     Undo,
+    Connect(Side),
     BigFile {
         path: PathBuf,
         view: bool,
@@ -135,7 +140,7 @@ enum Outcome {
 }
 
 struct Job {
-    handle: JobHandle,
+    cancel: Box<dyn Fn()>,
     dialog: Dialog,
     kind: JobKind,
     sources: Vec<PathBuf>,
@@ -175,6 +180,14 @@ pub struct App {
     kept: Option<Editor>,
     git: Git,
     quick: Option<quick::QuickView>,
+    vfs: Vfs,
+    /// Folders on their way to each panel; an empty path while connecting.
+    awaited: [Option<PathBuf>; 2],
+    /// Files on their way here, and back.
+    fetching: usize,
+    storing: usize,
+    /// Copies that other programs were given.
+    lent: Vec<tempfile::TempPath>,
     /// What can be taken back, the latest last.
     steps: Vec<undo::Step>,
     shell: Option<Shell>,
@@ -236,6 +249,11 @@ impl App {
             kept: None,
             git,
             quick: None,
+            vfs: Vfs::default(),
+            awaited: [None, None],
+            fetching: 0,
+            storing: 0,
+            lent: Vec::new(),
             steps: Vec::new(),
             shell: None,
             command_started: None,
@@ -333,7 +351,7 @@ impl App {
         // Answers that will not come any more count as Cancel.
         self.overlay = None;
         let Some(job) = self.job.take() else { return };
-        job.handle.cancel();
+        (job.cancel)();
         drop(job.question);
         let deadline = Instant::now() + JOB_GRACE;
         while let Ok(event) =
@@ -356,6 +374,7 @@ impl App {
             AppEvent::Input(_) | AppEvent::Wake => {}
             AppEvent::InputClosed => self.quit = true,
             AppEvent::Found => self.refresh_picker(),
+            AppEvent::Elsewhere(report) => self.report(report),
             AppEvent::Git => self.show_marks(),
             AppEvent::Job(event) => self.job_event(event),
             AppEvent::OpenFailed(path, why) => {
@@ -381,7 +400,13 @@ impl App {
 
     /// The clock, and before it what the background job is doing.
     fn corner(&self) -> String {
-        let clock = nfar_ui::clock();
+        let mut clock = nfar_ui::clock();
+        if self.fetching > 0 || self.awaited.iter().any(Option::is_some) {
+            clock = format!("Reading… {clock}");
+        }
+        if self.storing > 0 {
+            clock = format!("Saving… {clock}");
+        }
         let Some(job) = self.job.as_ref().filter(|j| j.background) else { return clock };
         let (title, _) = labels(job.kind);
         if job.question.is_some() {
@@ -749,7 +774,11 @@ impl App {
             Command::Open => {
                 if let Some(entry) = self.panel().current() {
                     let path = self.panel().dir.join(&entry.name);
-                    self.open_with_system(normalize(&path));
+                    if !self.is_elsewhere(self.active) {
+                        self.open_with_system(normalize(&path));
+                    } else if !entry.is_dir {
+                        self.fetch(path, elsewhere::Want::OpenWithSystem);
+                    }
                 }
             }
             Command::Copy => self.ask_transfer(false),
@@ -791,6 +820,7 @@ impl App {
             }
             Command::SwapPanels => {
                 self.panels.swap(0, 1);
+                self.awaited = [None, None];
                 self.active = self.active.other();
                 self.resize(self.size);
             }
@@ -840,7 +870,7 @@ impl App {
             Command::BulkRename => self.bulk_rename(),
             Command::QuickView => self.toggle_quick_view(),
             Command::Undo => self.ask_undo(),
-            Command::Connect => {}
+            Command::Connect => self.ask_connect(side),
             Command::SwitchEditor => self.switch_editor(),
             Command::GoRoot => {
                 // On Windows, the root of the current drive or share.
@@ -894,6 +924,7 @@ impl App {
                 // The text is a lossy rendering; keep the exact path if untouched.
                 let dest = if text == shown { dest } else { self.resolve(&text) };
                 if text.ends_with(std::path::is_separator)
+                    && !nfar_vfs::is_virtual(&dest)
                     && !dest.is_dir()
                     && let Err(e) = nfar_fs::make_folder(&dest)
                 {
@@ -974,6 +1005,11 @@ impl App {
                     self.edit_names_again(dir, before, &after);
                 }
             }
+            Ask::Connect(side) => {
+                if let Some((0, target)) = answer.filter(|(_, t)| !t.trim().is_empty()) {
+                    self.connect(side, target);
+                }
+            }
             Ask::Undo => {
                 if let Some((0, _)) = answer {
                     self.undo();
@@ -1014,6 +1050,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        if self.cannot_change() {
+            return;
+        }
+        // Other machines have no trash.
+        let wipe = wipe || self.is_elsewhere(self.active);
         let what = describe(&paths);
         let dialog = if wipe {
             let text = [format!("Delete {what} for good?"), "This cannot be undone.".into()];
@@ -1027,6 +1068,9 @@ impl App {
 
     fn make_folder(&mut self, name: &str) {
         let path = self.resolve(name);
+        if nfar_vfs::is_virtual(&path) {
+            return self.make_folder_elsewhere(path);
+        }
         if let Err(e) = nfar_fs::make_folder(&path) {
             return self.error("Error", format!("{e:#}"));
         }
@@ -1076,15 +1120,30 @@ impl App {
             visiting: false,
             takes_back: matches!(request, JobRequest::MoveBack { .. }),
             question: None,
-            handle: nfar_fs::start(request, tx),
+            cancel: self.start_right(request, tx),
         });
+    }
+
+    /// By the engine for local files, or the one for all others.
+    fn start_right(&self, request: JobRequest, events: Sender<JobEvent>) -> Box<dyn Fn()> {
+        let dest = match &request {
+            JobRequest::Copy { dest, .. } | JobRequest::Move { dest, .. } => Some(dest),
+            _ => None,
+        };
+        if sources(&request).iter().chain(dest).any(|p| nfar_vfs::is_virtual(p)) {
+            let job = self.vfs.start(request, events);
+            Box::new(move || job.cancel())
+        } else {
+            let job = nfar_fs::start(request, events);
+            Box::new(move || job.cancel())
+        }
     }
 
     fn job_dialog(&mut self, result: &DialogResult) {
         let Some(job) = &mut self.job else { return };
         match result {
             DialogResult::Open => {}
-            DialogResult::Button(1, _) => job.handle.cancel(),
+            DialogResult::Button(1, _) => (job.cancel)(),
             _ => job.background = true,
         }
     }
@@ -1140,6 +1199,9 @@ impl App {
             });
         }
         out.extend(self.unsaved());
+        if self.storing > 0 {
+            out.push("A file is still being saved on another machine.".into());
+        }
         if let Some(job) = &self.job {
             let (title, _) = labels(job.kind);
             out.push(format!("{title} is at {}% and will be cancelled.", job.percent));
@@ -1214,6 +1276,9 @@ impl App {
         if let Some(root) = drive_root(text) {
             return root;
         }
+        if text.starts_with("ssh://") {
+            return normalize(Path::new(text));
+        }
         normalize(&self.panel().dir.join(expand_home(text)))
     }
 
@@ -1227,24 +1292,15 @@ impl App {
     /// Read the panel's directory again, keeping the cursor and selection. If
     /// the directory is gone, climb to the nearest one that still exists.
     fn reread(&mut self, side: Side) {
-        let rows = self.rows(side);
+        if self.is_elsewhere(side) {
+            return self.list(side, self.panels[side.index()].dir.clone());
+        }
         let panel = &mut self.panels[side.index()];
         let before = panel.dir.clone();
         while !panel.dir.is_dir() && panel.dir.pop() {}
         let moved = panel.dir != before;
         match nfar_fs::read_dir(&panel.dir, panel.show_hidden) {
-            Ok(mut entries) => {
-                nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
-                let name = panel.current().map(|e| e.name.clone());
-                panel.entries = entries;
-                let PanelState { selected, entries, .. } = panel;
-                if !selected.is_empty() {
-                    let names: std::collections::HashSet<_> =
-                        entries.iter().map(|e| &e.name).collect();
-                    selected.retain(|n| names.contains(n));
-                }
-                panel.cursor_to(&name.unwrap_or_default(), rows);
-            }
+            Ok(entries) => self.refill(side, entries),
             Err(e) => {
                 let e = format!("{e:#}");
                 if self.overlay.is_none() {
@@ -1258,17 +1314,38 @@ impl App {
         self.look_at_git();
     }
 
-    fn go(&mut self, side: Side, dir: PathBuf) {
+    /// New entries for the folder that the panel is in.
+    fn refill(&mut self, side: Side, mut entries: Vec<FileEntry>) {
         let rows = self.rows(side);
         let panel = &mut self.panels[side.index()];
-        let mut entries = match nfar_fs::read_dir(&dir, panel.show_hidden) {
-            Ok(entries) => entries,
-            Err(e) => return self.error("Cannot open the folder", format!("{e:#}")),
-        };
         nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
+        let name = panel.current().map(|e| e.name.clone());
+        panel.entries = entries;
+        let PanelState { selected, entries, .. } = panel;
+        if !selected.is_empty() {
+            let names: std::collections::HashSet<_> = entries.iter().map(|e| &e.name).collect();
+            selected.retain(|n| names.contains(n));
+        }
+        panel.cursor_to(&name.unwrap_or_default(), rows);
+    }
+
+    fn go(&mut self, side: Side, dir: PathBuf) {
+        if nfar_vfs::is_virtual(&dir) {
+            return self.list(side, dir);
+        }
+        self.awaited[side.index()] = None;
+        match nfar_fs::read_dir(&dir, self.panels[side.index()].show_hidden) {
+            Ok(entries) => self.arrive(side, dir, entries),
+            Err(e) => self.error("Cannot open the folder", format!("{e:#}")),
+        }
+    }
+
+    fn arrive(&mut self, side: Side, dir: PathBuf, mut entries: Vec<FileEntry>) {
+        let rows = self.rows(side);
         self.visit_if_stayed(side);
         self.arrived[side.index()] = Instant::now();
         let panel = &mut self.panels[side.index()];
+        nfar_fs::sort(&mut entries, panel.sort, panel.reverse);
         let came_from = panel.dir.strip_prefix(&dir).ok().and_then(|p| p.iter().next());
         let came_from: OsString = came_from.unwrap_or_default().to_owned();
         panel.dir = dir;
@@ -1282,13 +1359,18 @@ impl App {
 
     fn rewatch(&mut self) {
         if let Some(watcher) = &mut self.watcher {
-            watcher.watch(&[&self.panels[0].dir, &self.panels[1].dir]);
+            let dirs = self.panels.iter().map(|p| p.dir.as_path());
+            let dirs: Vec<&Path> = dirs.filter(|d| !nfar_vfs::is_virtual(d)).collect();
+            watcher.watch(&dirs);
         }
     }
 
     fn go_parent(&mut self) {
-        if let Some(parent) = self.panel().dir.parent().map(Path::to_owned) {
-            self.go(self.active, parent);
+        match elsewhere::parent(&self.panel().dir) {
+            Some(parent) => self.go(self.active, parent),
+            // From the top of another machine, back to this one.
+            None if self.is_elsewhere(self.active) => self.command(Command::GoHome, None),
+            None => {}
         }
     }
 
@@ -1299,8 +1381,10 @@ impl App {
             self.go_parent();
         } else if entry.is_dir {
             self.go(self.active, path);
-        } else if self.config.choose.is_some() {
+        } else if self.config.choose.is_some() || self.is_elsewhere(self.active) {
             self.open_current(false);
+        } else if nfar_vfs::is_archive(&entry.name) {
+            self.go(self.active, path);
         } else {
             match nfar_fs::opens_as(&path, &entry) {
                 OpensAs::Program => match nfar_term::launch_line(&entry.name) {
@@ -1381,7 +1465,7 @@ impl App {
 
     /// And the other way round, when the panels go away.
     fn lead_shell(&mut self) {
-        let dir = self.panel().dir.clone();
+        let dir = self.local_dir();
         let Some(shell) = &mut self.shell else { return };
         self.shell_was_in = shell.cwd();
         if !shell.is_busy() && self.shell_was_in.as_ref().is_some_and(|d| !same_dir(d, &dir)) {
@@ -1415,7 +1499,7 @@ impl App {
         if self.shell.is_none() {
             let (width, height) = self.body_size();
             let tx = self.events.clone();
-            let shell = Shell::spawn(&self.panel().dir, width, height, move || {
+            let shell = Shell::spawn(&self.local_dir(), width, height, move || {
                 let _ = tx.send(AppEvent::Wake);
             })?;
             self.shell = Some(shell);
@@ -1449,6 +1533,9 @@ impl App {
     }
 
     fn run_line(&mut self, line: &str) {
+        if self.only_here("Cannot run commands") {
+            return;
+        }
         let dir = self.panel().dir.clone();
         self.visit(self.active);
         match self.ensure_shell() {
@@ -1609,6 +1696,7 @@ Tab other panel, Ins select, + - * select by mask
 Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
 Alt+G changed files, Alt+D compare with the last commit
 F12 back to the editor, Shift+F6 edit names as text
+Enter opens archives, Alt+S connects by SSH
 Ctrl+Q quick view, Ctrl+Z take back a move or rename
 Alt+F12 or Ctrl+G folders, Ctrl+D bookmark
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home

@@ -245,9 +245,17 @@ pub fn expand_home(text: &str) -> PathBuf {
 pub fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
-    for part in path.components() {
+    let mut parts = path.components().peekable();
+    // On another machine: `ssh://host` is one piece, and the top.
+    if parts.next_if(|p| p.as_os_str() == "ssh:").is_some() {
+        out = "ssh://".into();
+        out.as_mut_os_string().push(parts.next().map_or("".as_ref(), Component::as_os_str));
+    }
+    let top = out.clone();
+    for part in parts {
         match part {
             Component::CurDir => {}
+            Component::ParentDir if out == top => {}
             Component::ParentDir => {
                 out.pop();
             }
@@ -283,6 +291,9 @@ mod tests {
     fn normalizing() {
         assert_eq!(normalize(Path::new("/a/./b/../c/")), Path::new("/a/c"));
         assert_eq!(normalize(Path::new("/../..")), Path::new("/"));
+        let far = normalize(Path::new("ssh://me@host/a/../../b"));
+        assert!(far.to_str().unwrap().starts_with("ssh://me@host") && far.ends_with("b"));
+        assert_eq!(far.components().count(), 3);
         #[cfg(windows)]
         assert_eq!(normalize(Path::new(r"C:\a\..\..\b/c")), Path::new(r"C:\b\c"));
     }

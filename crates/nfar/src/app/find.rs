@@ -62,6 +62,9 @@ impl App {
     }
 
     pub(super) fn find_file(&mut self) {
+        if self.only_here("Cannot search") {
+            return;
+        }
         let root = self.panel().dir.clone();
         let finder = Finder::start(&root, self.panel().show_hidden, self.found());
         let picker = Picker::new("Find a file", "Type part of its name");
@@ -71,6 +74,9 @@ impl App {
     }
 
     pub(super) fn ask_search(&mut self) {
+        if self.only_here("Cannot search") {
+            return;
+        }
         let last = &self.search_form;
         let text =
             |label: &str, value: &str| Field::Text { label: label.into(), value: value.into() };

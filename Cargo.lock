@@ -922,6 +922,7 @@ dependencies = [
  "nfar-state",
  "nfar-term",
  "nfar-ui",
+ "nfar-vfs",
  "portable-pty",
  "ratatui",
  "serde",

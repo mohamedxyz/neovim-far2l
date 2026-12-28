@@ -30,7 +30,9 @@ impl App {
     /// Follow the cursor.
     pub(super) fn update_quick_view(&mut self) {
         let panel = &self.panels[self.active.index()];
-        let Some(quick) = &mut self.quick else { return };
+        // Fetching every file one passes would be slow and costly.
+        let elsewhere = nfar_vfs::is_virtual(&panel.dir);
+        let Some(quick) = self.quick.as_mut().filter(|_| !elsewhere) else { return };
         let path = match panel.current() {
             Some(entry) if !entry.is_parent() => panel.dir.join(&entry.name),
             _ => panel.dir.clone(),
