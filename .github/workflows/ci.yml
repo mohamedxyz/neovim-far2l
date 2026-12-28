@@ -21,7 +21,7 @@ jobs:
       - name: Install Neovim
         if: runner.os != 'Windows'
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y neovim; else brew install neovim; fi
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y neovim zsh fish; else brew install neovim; fi
       - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

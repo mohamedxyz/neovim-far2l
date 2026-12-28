@@ -1,6 +1,6 @@
 # nfar: a far2l-style file manager in Rust, with real Neovim inside
 
-Status: **v0.1 is built** (phases 0 to 2). Phases 3 and 4 are still ahead.
+Status: **v0.1 is built**, with the daily-use fixes in it. [What's next](#6-whats-next).
 `nfar` is a working name for the binary.
 
 ## 1. What we're building
@@ -9,8 +9,11 @@ A two-panel file manager that looks and drives like far2l. `F3`, `F4` and
 `Shift+F4` don't open a home-made editor: they open a stock `nvim`, drawn
 inside the app's own frame.
 
-- **Neovim is untouched.** No fork, no patches, no plugins to install. We start
-  the user's `nvim` binary as a child process and draw what it sends us.
+- **Neovim is untouched.** No fork, no patches. We start the user's `nvim` binary
+  as a child process and draw what it sends us.
+- **Our Neovim side is a plugin**, at the root of this repository. The app carries a
+  copy for the editor it embeds; anyone can also install it in their own Neovim,
+  where `:Nfar` brings up the panels.
 - **Config is injected by default.** Out of the box you get our Far-looking config.
 - **Your own config if you ask.** `--nvim-config user` or a path to an `init.lua`.
 - **The look is far2l's.** Same colours, double-line boxes, keybar and dialogs,
@@ -50,8 +53,8 @@ the Colorer engine (Neovim already does syntax).
 - In `user` and path modes we **don't** change colours, options or mappings.
   Setting `far_keys = true` turns the Far F-keys on there too.
 - `F3` view is the same thing with `-R` and `nomodifiable`. Files over 64 MB and
-  binaries go to a built-in hex/text viewer instead (phase 3; v0.1 asks first for
-  big files and opens binaries in nvim).
+  binaries should get a built-in hex viewer later; for now big files ask first and
+  `F3` shows binaries in nvim.
 
 Bundled config: `far` colourscheme, Far-style status line, and `F2` save,
 `F7` search, `F10`/`Esc Esc` quit with a save prompt. **It stays modal**: this is
@@ -115,11 +118,11 @@ crates/
   nfar-core/   shared types: Event, Command, FileEntry, PanelState, Theme
   nfar-fs/     listing, sorting, selection, copy/move/delete jobs, watching
   nfar-ui/     panels, keybar, menus, dialogs, command line, theme
-  nfar-nvim/   nvim process, RPC, grid, key translation, runtime/ (Lua)
+  nfar-nvim/   nvim process, RPC, grid, key translation, runtime/ (our config)
   nfar-term/   pty shell behind the panels
   nfar-gui/    window mode: ratatui Backend, font drawing, input
   nfar/        binary: main loop, config, wiring
-tests/golden/  expected screens
+lua/ plugin/ colors/   the Neovim plugin
 ```
 
 Rules that keep parallel work clean:
@@ -129,43 +132,38 @@ Rules that keep parallel work clean:
 - File jobs run on threads and report progress, conflicts and errors as `Event`s.
 - `nfar-nvim` exposes `spawn`, `resize`, `input`, `grid`, `quit`; no msgpack leaks out.
 
-## 6. Schedule: one lead, three parallel agents
+## 6. What's next
 
-### Phase 0: lead, alone
+The bar: two weeks of real work without opening another file manager.
 
-Workspace, `nfar-core` types, all dependencies pinned, stub crates that compile,
-CI (`fmt`, `clippy -D warnings`, tests on Linux and macOS), golden-screen helper.
+**Get around fast (v0.2)**
 
-**Gate:** everything compiles and the shared types are frozen. Parallel work
-does not start earlier; changing the types later costs all three agents.
+- Jump to any file by typing a few letters, respecting `.gitignore`
+- Search inside files with `Alt+F7`; `Enter` opens Neovim at that line
+- Folder history, bookmarks and frequent folders
+- Restore folders, sorting and command history at start
+- `cd` the user's own shell to the current folder on quitting
 
-### Phase 1: three agents, separate worktrees
+Done when any file in a 100,000-file repository takes under 2 seconds to reach.
 
-| Agent | Owns | Delivers | Done when |
-|---|---|---|---|
-| **A: Files** | `nfar-fs` | Listing, sort modes, masks, selection, copy/move/delete/mkdir, conflict handling, trash, cancel, watching | Tests on temp dirs cover symlinks, permissions, cross-device moves, non-UTF-8 names, cancel mid-copy |
-| **B: Skin** | `nfar-ui` | Panels (Brief, Medium, Full), keybar with Shift/Ctrl/Alt sets, top menu, dialogs, progress, command line | Golden screens match the reference at 80x24 and 120x40, in text **and** colour |
-| **C: Neovim** | `nfar-nvim`, `nfar-term` | RPC, grid, cursor, input, mouse, three config modes, Lua theme, pty shell | Tests against real nvim: open, edit, save, resize, crash, and proof that bundled mode ignores user config |
+**A developer's tool (v0.3)**
 
-Nobody edits outside their crates. A needed change to `nfar-core` goes to the lead.
+- Git in the panels: branch, changed files, a view of only those, diffs in Neovim
+- One Neovim that stays open: several files, instant `F4`, a key to flip back
+- Search results as a quickfix list
+- Bulk rename by editing the names in Neovim, with a preview
+- A project's own `F2` menu, trusted only after asking
 
-### Phase 2: lead, alone
+Done when edit, test, diff and commit all happen without leaving nfar.
 
-Wire up `nfar`, then drive the real binary in tmux: browse, copy, edit, save, quit.
+**The gaps (v0.4):** quick view, browsing in zip and tar, folders over SSH, undo for
+renames and moves.
 
-**Gate: v0.1.** Usable daily in a terminal.
+**Easy to trust (v1.0):** package managers, testing on real desktops, stable
+settings, speed checks in CI.
 
-### Phase 3: three agents again
-
-| Agent | Work |
-|---|---|
-| **A** | File search (`Alt+F7`), folder history, quick view, hex viewer, browsing inside zip and tar |
-| **B** | `nfar-gui`: window, VGA font, box drawing, keyboard and mouse |
-| **C** | User menu (`F2`), compare two files with nvim's diff mode, multiple open editors (`F12`), user-config polish |
-
-### Phase 4: lead
-
-Side-by-side check against far2l, performance pass, README, release builds. **v0.2.**
+Not planned: a plugin system of our own, AI chat, our own editor. The window mode with
+the VGA font waits until after 1.0.
 
 ## 7. Targets
 
@@ -177,7 +175,7 @@ Side-by-side check against far2l, performance pass, README, release builds. **v0
 
 | Risk | Plan |
 |---|---|
-| **Losing user files** | Copy to a temp name, then rename. Never delete a source before the copy is verified. Trash by default, `Shift+Del` is permanent. |
+| **Losing user files** | Copy to a temp name, then rename. Flush to disk first where a source is removed or a target replaced. Never delete a source before the copy is verified. Trash by default, `Shift+Del` is permanent. |
 | Terminals can't report every key (`Ctrl+1`, lone modifiers) | Use the kitty keyboard protocol where supported; every action is also in the `F9` menu. |
 | Terminal grabs `F10` or `F11` | Everything can be remapped in `config.toml`. |
 | User config blocks at startup with a prompt | Attach the UI and accept input right away, so the prompt is visible and answerable. |
@@ -196,7 +194,7 @@ Side-by-side check against far2l, performance pass, README, release builds. **v0
   15 runs each: first screen in 5 ms, `F4` to visible text in 22 ms (medians).
 
 Not checked yet: window mode, whether the VGA font covers every character we draw,
-zsh and fish as the shell behind the panels.
+the system trash and default applications on real desktops.
 
 ## References
 

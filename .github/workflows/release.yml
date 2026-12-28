@@ -35,7 +35,7 @@ jobs:
       - name: Install tools
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update && sudo apt-get install -y neovim musl-tools
+            sudo apt-get update && sudo apt-get install -y neovim musl-tools zsh fish
           elif [ "$RUNNER_OS" = Windows ]; then
             choco install neovim -y --no-progress
             echo 'C:\tools\neovim\nvim-win64\bin' >> "$GITHUB_PATH"
