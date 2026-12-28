@@ -3,9 +3,9 @@
 use super::{
     CHANGED, COMPARED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY,
     READ_ONLY_SOURCE, SAME_FILE, Side, SideKind, TOO_NEW, UNPROVEN, may_create, one_machine,
-    printable,
+    printable, still_folder,
 };
-use crate::files::{Item, ItemKind, NewFile, is_plain_name, set_mode, temp_beside};
+use crate::files::{Item, ItemKind, NewFile, is_plain_name, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -196,6 +196,10 @@ fn read_full(from: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+fn all_folders(folders: &[(Side, Vec<u8>)]) -> io::Result<()> {
+    folders.iter().rev().take(2).try_for_each(|(side, folder)| still_folder(side, folder))
+}
+
 /// `path` with links in its folders resolved, to compare places.
 fn real(side: &Side, path: &[u8]) -> Vec<u8> {
     let name = side.name(path);
@@ -315,9 +319,14 @@ impl Job {
         depth: usize,
     ) -> Flow<bool> {
         let mut renamed = false;
+        let within = self.inside.len();
         loop {
             self.check()?;
-            match self.step(ends, source, target, &mut renamed, depth) {
+            // A step that failed may have left its folders there.
+            self.inside.truncate(within);
+            let step = self.step(ends, source, target, &mut renamed, depth);
+            self.inside.truncate(within);
+            match step {
                 Ok(Some(complete)) => return Ok(complete),
                 Ok(None) => {}
                 Err(Fail::Cancel) => return Err(Cancelled),
@@ -448,6 +457,7 @@ impl Job {
             return Ok(Some(false));
         };
         if absent {
+            self.still_inside().map_err(|e| fail(to, target, e))?;
             match to.files.make_dir(target) {
                 Ok(()) => self.record(target),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
@@ -463,6 +473,12 @@ impl Job {
             }
             return Err(e);
         }
+        // The listing was of this folder only if it still is one.
+        still_folder(from, source).map_err(|e| fail(from, source, e))?;
+        if mv {
+            self.inside.push((from.clone(), source.to_vec()));
+        }
+        self.inside.push((to.clone(), target.to_vec()));
         for name in names {
             if !may_create(to, &name) {
                 let why = format!("refusing the name \"{}\"", printable(&name));
@@ -473,11 +489,13 @@ impl Job {
             let child = from.join(source, &name);
             complete &= self.transfer(ends, &child, &mut to.join(target, &name), depth + 1)?;
         }
+        self.still_inside().map_err(|e| fail(to, target, e))?;
         // Last, because writing the contents needs write access and bumps mtime.
         if absent && to.disk() {
             apply_dir_meta(target, Self::mode_for(ends, item), item);
         }
         if mv && complete {
+            still_folder(from, source).map_err(|e| fail(from, source, e))?;
             complete = self.attempt(from, source, || from.files.remove(source, true))?.is_some();
         }
         Ok(Some(complete))
@@ -529,6 +547,7 @@ impl Job {
                 "special files (pipes, sockets, devices) are not copied",
             ));
         }
+        self.still_inside().map_err(|e| fail(to, target, e))?;
         if mv && one_machine(from, to) {
             match from.files.rename(source, target, overwrite) {
                 Ok(()) => {
@@ -559,6 +578,7 @@ impl Job {
         if matches!(same, Same::Yes) {
             return Err(fail(from, source, SAME_FILE));
         }
+        self.still_inside().map_err(|e| fail(to, target, e))?;
         match to.files.rename(&temp.path, target, overwrite) {
             Ok(()) => temp.keep = true,
             Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => {
@@ -580,6 +600,7 @@ impl Job {
         // A size and a time to the second can stay as they were through a write.
         let fresh = item.modified.is_none_or(|t| t + Duration::from_secs(2) >= began);
         let cancel = self.cancel.clone();
+        let folders = self.inside.clone();
         let removed = self.attempt(from, source, || {
             let now = from.files.stat(source)?;
             if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
@@ -588,6 +609,7 @@ impl Job {
             if fresh {
                 unchanged(ends, source, target, item, &cancel)?;
             }
+            all_folders(&folders)?;
             from.files.remove(source, false)
         })?;
         Ok(Some(removed.is_some()))
@@ -602,6 +624,7 @@ impl Job {
         let leads_to = from.files.read_link(source).map_err(|e| fail(from, source, e))?;
         loop {
             self.check()?;
+            self.still_inside().map_err(|e| fail(to, target, e))?;
             let path = temp_beside(to.disk(), target);
             let mut temp = Temp { side: to, path, keep: false };
             match to.files.make_link(&temp.path, &leads_to) {
@@ -628,6 +651,8 @@ impl Job {
             let content = from.files.read(source).map_err(|e| fail(from, source, e))?;
             let path = temp_beside(to.disk(), target);
             let mut temp = Temp { side: to, path, keep: false };
+            // As late as can be: opening the source takes its time.
+            self.still_inside().map_err(|e| fail(to, target, e))?;
             let mut watched = Watched { content, job: self, start, read: 0, failed: None };
             let written = to.files.write(&temp.path, &mut watched, new);
             let (read, failed) = (watched.read, watched.failed);
@@ -679,10 +704,23 @@ fn flush(side: &Side, path: &[u8]) -> io::Result<()> {
 /// Best effort: some filesystems have no permissions or times to set.
 fn apply_dir_meta(path: &[u8], mode: Option<u32>, source: &Item) {
     let Ok(path) = crate::files::os_string(path).map(std::path::PathBuf::from) else { return };
-    if let (Some(time), Ok(dir)) = (source.modified, File::open(&path)) {
-        let _ = dir.set_modified(time);
+    let mut options = File::options();
+    options.read(true);
+    // Set through the folder itself: a link put in its place is not followed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
     }
+    let Ok(folder) = options.open(&path) else { return };
+    if let Some(time) = source.modified {
+        let _ = folder.set_modified(time);
+    }
+    #[cfg(unix)]
     if let Some(mode) = mode {
-        set_mode(&path, mode);
+        use std::os::unix::fs::PermissionsExt;
+        let _ = folder.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
     }
+    #[cfg(not(unix))]
+    let _ = mode;
 }

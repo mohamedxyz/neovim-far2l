@@ -26,6 +26,8 @@ struct State {
     panics: bool,
     /// What a file becomes just after it has been read for the first time.
     edits: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Folders that become links to another just after this operation on them.
+    swaps: Vec<(&'static str, u32, Vec<u8>, Vec<u8>)>,
     /// What every entry says about when it was last written.
     modified: Option<SystemTime>,
 }
@@ -66,6 +68,18 @@ fn item(name: &[u8], node: &Node) -> Item {
 }
 
 impl Memory {
+    /// Put a link where the folder was, as someone else might at any moment.
+    fn swap(state: &mut State, op: &str, path: &[u8]) {
+        let Some(at) = state.swaps.iter().position(|s| s.0 == op && s.2 == path) else { return };
+        if state.swaps[at].1 > 0 {
+            state.swaps[at].1 -= 1;
+            return;
+        }
+        let (_, _, path, target) = state.swaps.remove(at);
+        state.nodes.retain(|p, _| child(&path, p).is_none());
+        state.nodes.insert(path, Node::Link(target));
+    }
+
     fn with(nodes: &[(&str, Node)]) -> Memory {
         let memory = Memory::default();
         let mut state = memory.0.lock().unwrap();
@@ -108,6 +122,20 @@ impl Memory {
     }
 }
 
+/// Where `path` really is: links in its folders are followed.
+fn through_links(state: &State, path: &[u8]) -> Vec<u8> {
+    let mut names = path.split(|&b| b == b'/').filter(|n| !n.is_empty()).peekable();
+    let mut found = b"/".to_vec();
+    while let Some(name) = names.next() {
+        found = join(false, &found, name);
+        if let (Some(Node::Link(target)), true) = (state.nodes.get(&found), names.peek().is_some())
+        {
+            found = target.clone();
+        }
+    }
+    found
+}
+
 fn child<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     let rest = path.strip_prefix(dir)?;
     let rest = if dir.ends_with(b"/") { rest } else { rest.strip_prefix(b"/")? };
@@ -118,10 +146,18 @@ impl Files for Memory {
     fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
         let mut state = self.0.lock().unwrap();
         Self::trip(&mut state, "list", dir)?;
+        // Opening a folder follows a link in its place.
+        let dir = match state.nodes.get(&through_links(&state, dir)) {
+            Some(Node::Link(target)) => target.clone(),
+            _ => through_links(&state, dir),
+        };
+        let dir = dir.as_slice();
         let when = |name, node| Item { modified: state.modified, ..item(name, node) };
         let real = state.nodes.iter().filter_map(|(p, n)| child(dir, p).map(|name| when(name, n)));
         let claimed = state.claims.iter().filter(|c| c.0 == dir).map(|c| c.1.clone());
-        Ok(real.chain(claimed).collect())
+        let found = real.chain(claimed).collect();
+        Self::swap(&mut state, "list", dir);
+        Ok(found)
     }
 
     fn stat(&self, path: &[u8]) -> io::Result<Item> {
@@ -131,6 +167,7 @@ impl Files for Memory {
             Self::trip(&mut state, "probe", &path[..at.max(1)])?;
         }
         assert!(!state.panics, "as asked");
+        let path = &through_links(&state, path);
         let node = state.nodes.get(path).ok_or(io::Error::from(ErrorKind::NotFound))?;
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
         Ok(Item { modified: state.modified, ..item(name, node) })
@@ -141,15 +178,17 @@ impl Files for Memory {
         Self::trip(&mut state, "read", path)?;
         let drops = Self::trip(&mut state, "read half", path).is_err();
         let delay = state.delay;
-        let Some(Node::File(data, _)) = state.nodes.get_mut(path) else {
+        let real = through_links(&state, path);
+        let Some(Node::File(data, _)) = state.nodes.get_mut(&real) else {
             return Err(ErrorKind::NotFound.into());
         };
         let content = io::Cursor::new(data.clone());
         if let Some(at) = state.edits.iter().position(|e| e.0 == path) {
             let after = state.edits.remove(at).1;
-            let Some(Node::File(data, _)) = state.nodes.get_mut(path) else { unreachable!() };
+            let Some(Node::File(data, _)) = state.nodes.get_mut(&real) else { unreachable!() };
             *data = after;
         }
+        Self::swap(&mut state, "read", path);
         Ok(Box::new(Slow(content, delay, drops)))
     }
 
@@ -168,7 +207,8 @@ impl Files for Memory {
         content.read_to_end(&mut data)?;
         let mut state = self.0.lock().unwrap();
         let mode = new.mode.unwrap_or(0o644);
-        state.nodes.insert(path.to_vec(), Node::File(data, mode));
+        let path = through_links(&state, path);
+        state.nodes.insert(path, Node::File(data, mode));
         Ok(())
     }
 
@@ -177,7 +217,8 @@ impl Files for Memory {
         if state.nodes.contains_key(path) {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        state.nodes.insert(path.to_vec(), Node::Folder);
+        let path = through_links(&state, path);
+        state.nodes.insert(path, Node::Folder);
         Ok(())
     }
 
@@ -189,6 +230,7 @@ impl Files for Memory {
     fn remove(&self, path: &[u8], is_dir: bool) -> io::Result<()> {
         let mut state = self.0.lock().unwrap();
         Self::trip(&mut state, "remove", path)?;
+        let path = &through_links(&state, path);
         if is_dir && state.nodes.keys().any(|p| child(path, p).is_some()) {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
@@ -198,6 +240,7 @@ impl Files for Memory {
     fn rename(&self, from: &[u8], to: &[u8], replace: bool) -> io::Result<()> {
         let mut state = self.0.lock().unwrap();
         Self::trip(&mut state, "rename", from)?;
+        let (from, to) = (&*through_links(&state, from), &*through_links(&state, to));
         if !replace && state.nodes.contains_key(to) {
             return Err(ErrorKind::AlreadyExists.into());
         }
@@ -852,4 +895,92 @@ fn a_big_file_that_was_just_written_is_not_read_twice_but_kept() {
     let report = world.run(moving("ssh://h/big", "ssh://o/again"), &[], &[]);
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(!world.machine.has("/big"));
+}
+
+fn swapping(world: &World, (op, after): (&'static str, u32), path: &str, target: &str) {
+    let swap = (op, after, path.as_bytes().to_vec(), target.as_bytes().to_vec());
+    world.machine.0.lock().unwrap().swaps.push(swap);
+}
+
+#[test]
+fn a_folder_that_turns_into_a_link_is_not_followed_to_delete() {
+    let nodes = [
+        ("/junk", Node::Folder),
+        ("/junk/sub", Node::Folder),
+        ("/keep", Node::Folder),
+        ("/keep/precious", file("p")),
+    ];
+    let world = World::new(&nodes);
+    // The first listing only counts.
+    swapping(&world, ("list", 1), "/junk/sub", "/keep");
+    let report = world.run(JobRequest::Wipe { paths: vec!["ssh://h/junk".into()] }, &[], &[]);
+    assert_eq!(report.errors[0], SWAPPED, "{report:?}");
+    assert!(world.machine.has("/keep/precious"));
+
+    // The same while it is being moved away.
+    let world = World::new(&nodes);
+    world.machine.0.lock().unwrap().nodes.insert(b"/junk/sub/f".to_vec(), file("f"));
+    swapping(&world, ("read", 0), "/junk/sub/f", "/keep");
+    let report = world.run(moving("ssh://h/junk", "ssh://o/"), &[], &[]);
+    assert!(!report.errors.is_empty(), "{report:?}");
+    assert!(world.machine.has("/keep/precious"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_folder_that_turns_into_a_link_is_not_written_into() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new(&[("/src", Node::Folder), ("/src/sub", Node::Folder)]);
+    world.machine.0.lock().unwrap().nodes.insert(b"/src/sub/f".to_vec(), file("payload"));
+    let victim = world.path("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(world.path("dst")).unwrap();
+    // The swap happens on the disk, when the job first reads the file.
+    let (tx, rx) = mpsc::channel();
+    let dst = world.path("dst/src/sub");
+    let far = world.machine.clone();
+    let open = move |path: &Path| -> Opened {
+        let (files, kind, base, inner): (Arc<dyn Files>, _, _, _) =
+            match path.to_str().unwrap().strip_prefix("ssh://h") {
+                Some(rest) => {
+                    let meddle = Meddling(far.clone(), dst.clone());
+                    (Arc::new(meddle), SideKind::Machine, "ssh://h", rest.to_owned())
+                }
+                None => (Arc::new(Disk), SideKind::Disk, "", path.to_str().unwrap().to_owned()),
+            };
+        Ok((Side { files, kind, base: base.into() }, inner.into_bytes()))
+    };
+    let request = copy("ssh://h/src", world.path("dst"));
+    run_on(open, request, tx, Arc::new(AtomicBool::new(false)));
+    let report = finish(rx, &[], &[]);
+    assert!(report.errors.iter().all(|e| e == SWAPPED) && !report.errors.is_empty());
+    assert!(names(&victim).is_empty());
+    assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o7777, 0o700);
+}
+
+/// A machine which, as a file is read, turns a folder on this disk into a link
+/// to `victim`.
+#[cfg(unix)]
+struct Meddling(Arc<Memory>, PathBuf);
+
+#[cfg(unix)]
+impl Files for Meddling {
+    fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
+        self.0.list(dir)
+    }
+
+    fn stat(&self, path: &[u8]) -> io::Result<Item> {
+        self.0.stat(path)
+    }
+
+    fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
+        fs::remove_dir(&self.1)?;
+        std::os::unix::fs::symlink("../../victim", &self.1)?;
+        self.0.read(path)
+    }
+
+    fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.read_link(path)
+    }
 }

@@ -36,6 +36,7 @@ const CHANGED: &str = "source changed while being moved; it was kept";
 const TOO_NEW: &str = "written to just before the move, and too big to read again; it was kept";
 /// The most read again to make sure that a source has not changed.
 const COMPARED: u64 = 16 << 20;
+const SWAPPED: &str = "the folder was replaced while the job was in it";
 /// Deeper than any real tree; a lying server could otherwise go on for ever.
 const DEPTH: usize = 512;
 
@@ -69,6 +70,7 @@ fn run_on(
         ignore_errors: false,
         skipped: 0,
         written: HashMap::new(),
+        inside: Vec::new(),
     };
     let spawned = thread::Builder::new()
         .name("nfar-vfs-job".into())
@@ -220,6 +222,8 @@ struct Job {
     skipped: u64,
     /// What this job wrote on the target's side, by `loose` spelling.
     written: HashMap<String, Vec<Vec<u8>>>,
+    /// The folders being worked in, on both sides, with the innermost last.
+    inside: Vec<(Side, Vec<u8>)>,
 }
 
 enum Conflict {
@@ -423,6 +427,23 @@ impl Job {
         Ok(false)
     }
 
+    /// Fail if a folder being worked in is no longer one: someone may have put
+    /// a link there, which would lead the job elsewhere. All are looked at on
+    /// this disk, where that costs little; elsewhere the innermost of each side.
+    fn still_inside(&self) -> io::Result<()> {
+        let mut seen: Vec<SideKind> = Vec::new();
+        for (side, folder) in self.inside.iter().rev() {
+            if !side.disk() && seen.contains(&side.kind) {
+                continue;
+            }
+            seen.push(side.kind);
+            if side.files.stat(folder)?.kind != ItemKind::Folder {
+                return Err(io::Error::other(SWAPPED));
+            }
+        }
+        Ok(())
+    }
+
     /// Run `op` on `path` until it works or the user gives up on it.
     fn attempt<T>(
         &mut self,
@@ -570,13 +591,31 @@ impl Job {
             let Some((names, all)) = self.names(side, path)? else {
                 return Ok(false);
             };
-            empty = all;
-            for name in names {
-                empty &= self.wipe(side, &side.join(path, &name), depth + 1)?;
+            // What was listed is only its content if it is still a folder.
+            self.inside.push((side.clone(), path.to_vec()));
+            let listed = self.attempt(side, path, || still_folder(side, path))?.is_some();
+            empty = all && listed;
+            if listed {
+                for name in names {
+                    empty &= self.wipe(side, &side.join(path, &name), depth + 1)?;
+                }
             }
+            self.inside.pop();
         }
-        let removed =
-            empty && self.attempt(side, path, || side.files.remove(path, folder))?.is_some();
+        let mut removed = false;
+        if empty {
+            removed = loop {
+                self.check()?;
+                match self.still_inside().and_then(|()| side.files.remove(path, folder)) {
+                    Ok(()) => break true,
+                    Err(e) => {
+                        if !self.error_at(side.shown(path), e)? {
+                            break false;
+                        }
+                    }
+                }
+            };
+        }
         if removed && !folder {
             self.progress.files_done += 1;
             if item.kind == ItemKind::File {
@@ -584,6 +623,13 @@ impl Job {
             }
         }
         Ok(removed)
+    }
+}
+
+fn still_folder(side: &Side, folder: &[u8]) -> io::Result<()> {
+    match side.files.stat(folder)?.kind {
+        ItemKind::Folder => Ok(()),
+        _ => Err(io::Error::other(SWAPPED)),
     }
 }
 
