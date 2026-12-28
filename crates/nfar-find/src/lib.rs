@@ -1,9 +1,16 @@
 //! Finding files by name and by content, in the background.
 
+mod finder;
+mod line;
+mod rank;
+mod search;
+mod walk;
+
 use anyhow::Result;
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How many results are kept, best or first found.
 pub const MAX_FILES: usize = 1000;
@@ -34,23 +41,38 @@ pub struct Found {
     pub done: bool,
 }
 
+/// A panic elsewhere must not take the results with it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Lists everything below a folder once and ranks it against what is typed.
 /// Dropping it stops the work without waiting.
-pub struct Finder {}
+pub struct Finder {
+    shared: Arc<finder::Shared>,
+}
 
 impl Finder {
     /// Never blocks. Leaves out what `.gitignore` and friends exclude, `.git`
     /// itself, and, unless `hidden`, hidden files. `wake` is called from a
     /// background thread whenever `results` has something new.
-    pub fn start(_root: &Path, _hidden: bool, _wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Finder {}
+    pub fn start(root: &Path, hidden: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Finder { shared: finder::start(root, hidden, wake) }
     }
 
     /// Rank against `text` from now on. Never blocks. Empty shows everything.
-    pub fn query(&mut self, _text: &str) {}
+    pub fn query(&mut self, text: &str) {
+        self.shared.query(text);
+    }
 
     pub fn results(&self) -> Found {
-        Found::default()
+        self.shared.results()
+    }
+}
+
+impl Drop for Finder {
+    fn drop(&mut self) {
+        self.shared.stop();
     }
 }
 
@@ -96,23 +118,28 @@ pub struct SearchProgress {
 }
 
 /// A running or finished search. Dropping it stops the work without waiting.
-pub struct Search {}
+pub struct Search {
+    shared: Arc<search::Shared>,
+}
 
 impl Search {
     /// Never blocks. A bad regular expression is an error with a clear message.
-    pub fn start(
-        _request: SearchRequest,
-        _wake: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self> {
-        Ok(Search {})
+    pub fn start(request: SearchRequest, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        Ok(Search { shared: search::start(request, wake)? })
     }
 
     pub fn progress(&self) -> SearchProgress {
-        SearchProgress::default()
+        self.shared.progress()
     }
 
     /// Hits from the `from`th on. Earlier hits never change or move.
-    pub fn hits(&self, _from: usize) -> Vec<LineHit> {
-        Vec::new()
+    pub fn hits(&self, from: usize) -> Vec<LineHit> {
+        self.shared.hits(from)
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.shared.stop();
     }
 }
