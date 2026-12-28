@@ -121,6 +121,13 @@ impl State {
         self.change(Change::Forget(dir.to_path_buf()));
     }
 
+    /// Whether the user has allowed this file, with exactly this content, to offer commands.
+    pub fn trusts(&self, _file: &Path, _content: &[u8]) -> bool {
+        false
+    }
+
+    pub fn trust(&mut self, _file: &Path, _content: &[u8]) {}
+
     /// Folders matching every word of `query` (any case), bookmarks first, then by a
     /// mix of how often and how recently they were visited. Touches no disk.
     pub fn places(&self, query: &str) -> Vec<Place> {
