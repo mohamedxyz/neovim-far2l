@@ -332,7 +332,7 @@ impl App {
         for (path, copy) in &self.storing {
             let name = display_name(path.as_os_str());
             let copy = copy.display();
-            trouble.push(format!("{name} was still being saved. What you wrote is in\n{copy}"));
+            trouble.push(format!("{name} was still being saved.\nWhat you wrote is in\n{copy}"));
         }
         trouble.extend(self.remember().err().map(|e| format!("cannot save the history: {e:#}")));
         if let Some(file) = &self.config.cd_file {
@@ -372,7 +372,7 @@ impl App {
                 let name = display_name(path.as_os_str());
                 let copy = copy.display();
                 Some(format!(
-                    "{name} changed there and was not saved. What you wrote is in\n{copy}"
+                    "{name} changed there and was not saved.\nWhat you wrote is in\n{copy}"
                 ))
             }
             _ => None,

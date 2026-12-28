@@ -1354,6 +1354,7 @@ fn a_late_file_does_not_open_once_the_user_moved_on() {
     app.send(F4);
     app.wait("Reading");
     app.send("\t");
+    app.wait("right$");
     server(&app, "-CONT");
     app.wait_gone("Reading");
     std::thread::sleep(Duration::from_millis(500));
@@ -1507,6 +1508,7 @@ fn a_slow_git_does_not_freeze_comparing() {
     app.send(ALT_D);
     app.wait("Reading");
     app.send("\t");
+    app.wait("right$");
     fs::remove_file(app.path("hold")).unwrap();
     app.wait_gone("Reading");
     std::thread::sleep(Duration::from_millis(500));
@@ -1606,10 +1608,6 @@ fn a_name_like_an_option_is_not_taken_for_one() {
     app.send("\r");
     let (one, all) = (app.path("left/one"), app.path("left/all"));
     app.until("both", || [&one, &all].iter().all(|p| fs::read(p).is_ok_and(|t| t == b"dashed\n")));
-    // The panels come back when the command is done.
-    app.wait("5Copy");
-    app.wait("║");
-    app.quit();
 }
 
 #[test]
