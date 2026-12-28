@@ -8,4 +8,12 @@ rust-version.workspace = true
 [dependencies]
 nfar-core.workspace = true
 anyhow.workspace = true
+bzip2.workspace = true
+deflate64.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+lzma-rust2 = { workspace = true, features = ["encoder"] }
