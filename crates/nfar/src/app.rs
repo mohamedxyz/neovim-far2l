@@ -923,6 +923,11 @@ impl App {
                 let Some((0, name)) = answer else { return };
                 if !name.is_empty() {
                     let path = self.resolve(&name);
+                    // Neovim is only given files that it can write.
+                    if nfar_vfs::is_virtual(&path) {
+                        let why = "This only works in folders on this computer.";
+                        return self.error("Cannot edit", why);
+                    }
                     self.open_editor(path, false, StartAt::Top);
                 }
             }

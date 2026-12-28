@@ -1328,3 +1328,16 @@ fn a_late_file_does_not_open_once_the_user_moved_on() {
     assert!(app.text().contains("5Copy"), "{}", app.text());
     app.quit();
 }
+
+/// Neovim cannot write there, so what was typed would be lost.
+#[test]
+fn a_new_file_is_only_made_on_this_computer() {
+    let mut app = App::start(&[]);
+    app.send("\x1b[1;2S");
+    app.wait("File to edit");
+    app.send("ssh://me@example/notes\r");
+    app.wait("folders on this computer");
+    app.send("\r");
+    app.wait_gone("folders on this computer");
+    app.quit();
+}
