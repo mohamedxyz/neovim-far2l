@@ -17,6 +17,7 @@ struct Run {
     progress: Vec<Progress>,
     cancelled: bool,
     skipped: u64,
+    moved: Vec<(PathBuf, PathBuf)>,
 }
 
 fn job(request: JobRequest) -> (JobHandle, Receiver<JobEvent>) {
@@ -46,7 +47,8 @@ fn drive(
                 }
                 run.errors.push(message);
             }
-            JobEvent::Done { cancelled, skipped, .. } => {
+            JobEvent::Done { cancelled, skipped, moved, .. } => {
+                run.moved = moved;
                 run.cancelled = cancelled;
                 run.skipped = skipped;
                 assert!(rx.recv_timeout(Duration::from_secs(5)).is_err(), "event after Done");
@@ -660,4 +662,167 @@ fn sources_differing_only_in_case_do_not_overwrite_each_other() {
     assert_eq!((r.errors.len(), r.skipped), (1, 1));
     assert_eq!(read(&d.join("out/name")), "first");
     assert_eq!(read(&d.join("two/name")), "second");
+}
+
+fn back(moved: &[(PathBuf, PathBuf)]) -> JobRequest {
+    let moves = moved.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+    JobRequest::MoveBack { moves }
+}
+
+fn pairs(moves: &[(&Path, &Path)]) -> Vec<(PathBuf, PathBuf)> {
+    moves.iter().map(|(a, b)| (a.to_path_buf(), b.to_path_buf())).collect()
+}
+
+#[test]
+fn a_move_can_be_taken_back_and_taken_back_again() {
+    let (_t, d) = temp();
+    put(&d.join("here/a"), "a");
+    put(&d.join("here/sub/b"), "b");
+    fs::create_dir(d.join("there")).unwrap();
+    let (a, sub, there) = (d.join("here/a"), d.join("here/sub"), d.join("there"));
+    let r = run(mv(&[&a, &sub], &there));
+    assert_eq!(r.moved, pairs(&[(&a, &there.join("a")), (&sub, &there.join("sub"))]));
+
+    let undone = run(back(&r.moved));
+    assert_eq!(tree(&d), ["here", "here/a", "here/sub", "here/sub/b", "there"]);
+    assert_eq!(undone.moved, pairs(&[(&there.join("a"), &a), (&there.join("sub"), &sub)]));
+    assert_eq!(undone.progress.last().unwrap().files_done, 2);
+
+    run(back(&undone.moved));
+    assert_eq!(tree(&d), ["here", "there", "there/a", "there/sub", "there/sub/b"]);
+}
+
+#[test]
+fn copies_are_not_listed_as_moves() {
+    let (_t, d) = temp();
+    put(&d.join("a"), "a");
+    assert!(run(copy(&[&d.join("a")], &d.join("b"))).moved.is_empty());
+}
+
+#[test]
+fn what_joined_or_replaced_something_cannot_be_taken_back() {
+    let (_t, d) = temp();
+    let (from, out) = (d.join("from"), d.join("out"));
+    for name in ["merged/new", "over", "skipped", "renamed", "clean"] {
+        put(&from.join(name), "new");
+    }
+    for name in ["merged/old", "over", "skipped", "renamed"] {
+        put(&out.join(name), "old");
+    }
+    let sources = ["clean", "merged", "over", "renamed", "skipped"].map(|n| from.join(n));
+    let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let r = run_answering(
+        mv(&sources, &out),
+        vec![ConflictReply::Overwrite, ConflictReply::Rename("other".into()), ConflictReply::Skip],
+    );
+    assert_eq!(
+        r.moved,
+        pairs(&[
+            (&from.join("clean"), &out.join("clean")),
+            (&from.join("renamed"), &out.join("other")),
+        ])
+    );
+    // A merge is not listed even when nothing inside it clashed.
+    assert!(!exists(&from.join("merged")));
+}
+
+#[test]
+fn a_cancelled_move_lists_what_was_done() {
+    let (_t, d) = temp();
+    put(&d.join("a"), "a");
+    put(&d.join("b"), "new");
+    put(&d.join("out/b"), "old");
+    let out = d.join("out");
+    let r = drive(
+        &job(mv(&[&d.join("a"), &d.join("b")], &out)).1,
+        |_| Some(ConflictReply::Cancel),
+        |p| panic!("error on {p:?}"),
+    );
+    assert!(r.cancelled);
+    assert_eq!(r.moved, pairs(&[(&d.join("a"), &out.join("a"))]));
+}
+
+#[test]
+fn moving_back_what_is_gone_is_an_ordinary_error() {
+    let (_t, d) = temp();
+    put(&d.join("here"), "x");
+    let moves = vec![
+        (d.join("gone"), d.join("deep/er/gone")),
+        (d.join("here"), d.join("lost/folder/here")),
+    ];
+    let r = run_skipping(JobRequest::MoveBack { moves });
+    assert_eq!((r.errors.len(), r.skipped, r.cancelled), (1, 1, false));
+    // The folder that had gone is made again, but none for the missing file.
+    assert_eq!(tree(&d), ["lost", "lost/folder", "lost/folder/here"]);
+    assert_eq!(r.moved.len(), 1);
+
+    // Retry finds it once it is back.
+    let moves = vec![(d.join("late"), d.join("found"))];
+    let rx = job(JobRequest::MoveBack { moves }).1;
+    let r = drive(
+        &rx,
+        |t| panic!("conflict on {t:?}"),
+        |p| {
+            put(p, "y");
+            Some(ErrorReply::Retry)
+        },
+    );
+    assert_eq!((read(&d.join("found")), r.moved.len()), ("y".into(), 1));
+}
+
+#[test]
+fn moving_back_asks_before_replacing() {
+    let (_t, d) = temp();
+    put(&d.join("now"), "moved");
+    put(&d.join("was"), "newcomer");
+    let moves = vec![(d.join("now"), d.join("was"))];
+    let r = run_answering(JobRequest::MoveBack { moves: moves.clone() }, vec![ConflictReply::Skip]);
+    assert!(r.moved.is_empty());
+    assert_eq!(read(&d.join("was")), "newcomer");
+    let r = run_answering(JobRequest::MoveBack { moves }, vec![ConflictReply::Overwrite]);
+    assert!(r.moved.is_empty());
+    assert_eq!((tree(&d), read(&d.join("was"))), (vec!["was".to_string()], "moved".into()));
+}
+
+#[test]
+fn moving_back_into_itself_leaves_nothing_behind() {
+    let (_t, d) = temp();
+    put(&d.join("a/f"), "f");
+    let moves = vec![(d.join("a"), d.join("a/b/c"))];
+    let r = run_skipping(JobRequest::MoveBack { moves });
+    assert_eq!((r.errors.len(), r.moved.len()), (1, 0));
+    assert_eq!(tree(&d), ["a", "a/f"]);
+}
+
+#[test]
+fn a_change_of_case_can_be_taken_back() {
+    let (_t, d) = temp();
+    put(&d.join("name"), "x");
+    let r = run(mv(&[&d.join("name")], &d.join("Name")));
+    assert_eq!(r.moved, pairs(&[(&d.join("name"), &d.join("Name"))]));
+    run(back(&r.moved));
+    assert_eq!(tree(&d), ["name"]);
+}
+
+#[test]
+fn moves_across_devices_can_be_taken_back() {
+    let (_t, d) = temp();
+    let Some(other) = elsewhere(&d) else {
+        eprintln!("skipped: no second device");
+        return;
+    };
+    let o = other.path();
+    put(&d.join("t/sub/f"), "f");
+    put(&d.join("g"), "g");
+    let r = run(mv(&[&d.join("t"), &d.join("g")], o));
+    assert_eq!(r.moved, pairs(&[(&d.join("t"), &o.join("t")), (&d.join("g"), &o.join("g"))]));
+    let undone = run(back(&r.moved));
+    assert_eq!(undone.moved.len(), 2);
+    assert_eq!(tree(&d), ["g", "t", "t/sub", "t/sub/f"]);
+    assert!(tree(o).is_empty());
+
+    // A folder that leaves something behind did not move whole.
+    let odd = uncopyable(&d.join("t/pipe"));
+    let r = run_skipping(mv(&[&d.join("t")], o));
+    assert_eq!(r.moved.len(), usize::from(!odd));
 }

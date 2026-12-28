@@ -70,6 +70,8 @@ fn start_with(request: JobRequest, events: Sender<JobEvent>, trasher: Trasher) -
         ignore_errors: false,
         skipped: 0,
         written: HashSet::new(),
+        moved: Vec::new(),
+        joined: false,
     };
     let spawned = thread::Builder::new()
         .name("nfar-job".into())
@@ -107,6 +109,10 @@ struct Job {
     skipped: u64,
     /// Lowercased targets this job wrote, where names ignore case.
     written: HashSet<String>,
+    /// From where to where each source went that can simply be moved back.
+    moved: Vec<(PathBuf, PathBuf)>,
+    /// Something has merged into or replaced what was there before.
+    joined: bool,
 }
 
 enum Conflict {
@@ -120,21 +126,20 @@ impl Job {
         match request {
             JobRequest::Copy { sources, dest } => self.transfer_all(false, sources, dest),
             JobRequest::Move { sources, dest } => self.transfer_all(true, sources, dest),
-            // Until the job engine learns it.
-            JobRequest::MoveBack { .. } => Ok(()),
+            JobRequest::MoveBack { moves } => self.move_back(moves),
             JobRequest::Trash { paths } => self.trash_all(paths, trasher),
             JobRequest::Wipe { paths } => self.wipe_all(paths),
         }?;
         self.check()
     }
 
-    fn done(&self, kind: JobKind, cancelled: bool) {
+    fn done(&mut self, kind: JobKind, cancelled: bool) {
         let done = JobEvent::Done {
             id: self.id,
             kind,
             cancelled,
             skipped: self.skipped,
-            moved: Vec::new(),
+            moved: std::mem::take(&mut self.moved),
         };
         let _ = self.events.send(done);
     }
@@ -268,14 +273,25 @@ impl Job {
                 .any(|a| self.written.contains(&a.to_string_lossy().to_lowercase()))
     }
 
+    fn note_moved(&mut self, from: &Path, to: &Path) {
+        self.moved.push((sys::external(from), sys::external(to)));
+    }
+
+    /// Report a path no job may act on. True if this is one.
+    fn refused(&mut self, path: &Path) -> Flow<bool> {
+        if !sys::is_protected(path) {
+            return Ok(false);
+        }
+        let message = format!("refusing to act on \"{}\"", display_name(path.as_os_str()));
+        while self.error(path, &message)? {}
+        Ok(true)
+    }
+
     /// Normalise paths and drop the paths no job may act on.
     fn vet(&mut self, paths: Vec<PathBuf>) -> Flow<Vec<PathBuf>> {
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
-            if sys::is_protected(&path) {
-                let message = format!("refusing to act on \"{}\"", display_name(path.as_os_str()));
-                while self.error(&path, &message)? {}
-            } else {
+            if !self.refused(&path)? {
                 out.push(sys::source_path(path));
             }
         }
