@@ -1217,9 +1217,9 @@ fn undo_takes_back_only_what_it_showed() {
 
     // Unless the job was quicker than the key, it showed the first move, and
     // must not take back the second unasked.
-    let text = app.text();
-    let shown = text.lines().find(|l| l.contains('→')).unwrap();
-    if !shown.contains("b.txt") {
+    app.wait("{ Undo }");
+    app.wait("→");
+    if !app.text().contains(&format!("{}b.txt", std::path::MAIN_SEPARATOR)) {
         app.send("\r");
         std::thread::sleep(Duration::from_millis(500));
         assert!(b.exists() && a.exists(), "{}", app.text());
