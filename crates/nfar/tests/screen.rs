@@ -1175,7 +1175,8 @@ fn works_on_other_machines() {
     app.wait("on another machine: me@example");
     app.send("w");
     app.until("the file to go", || !remote.exists());
-    app.wait_job();
+    // The panel is read again once the job is done.
+    app.wait("0 bytes in 0 files");
     app.quit();
 }
 
