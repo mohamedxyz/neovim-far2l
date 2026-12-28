@@ -1,6 +1,7 @@
 //! vt100 state to `CellGrid`, plus the replies a terminal owes its programs.
 
 use nfar_core::{CellGrid, CursorShape, GridCell, Rgb};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use vt100::{Color, CursorStyle};
 
@@ -82,13 +83,42 @@ pub fn grid(screen: &vt100::Screen) -> CellGrid {
     }
     let (row, col) = screen.cursor_position();
     // The column equals the width while a line wrap is pending.
-    grid.cursor = (!screen.hide_cursor() && row < height).then_some((col.min(width - 1), row));
+    let shown = !screen.hide_cursor() && row < height && screen.scrollback() == 0;
+    grid.cursor = shown.then_some((col.min(width - 1), row));
     grid.cursor_shape = match screen.cursor_style() {
         CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => CursorShape::Underline,
         CursorStyle::BlinkVerticalBar | CursorStyle::SteadyVerticalBar => CursorShape::Bar,
         _ => CursorShape::Block,
     };
     grid
+}
+
+/// The scrollback and the screen as text, without the padding of short lines
+/// and with wrapped lines joined.
+pub fn text(screen: &mut vt100::Screen) -> String {
+    let (rows, cols) = screen.size();
+    let (height, history) = (usize::from(rows.get()), screen.scrollback_len());
+    let position = screen.scrollback();
+    let mut out = String::new();
+    let mut top = 0;
+    while top < history + height {
+        let offset = history.saturating_sub(top);
+        screen.set_scrollback(offset);
+        let first = top - (history - offset);
+        for (y, row) in screen.rows(0, cols.get()).enumerate().skip(first) {
+            if screen.row_wrapped(y as u16) {
+                out.push_str(&row);
+            } else {
+                out.push_str(row.trim_end());
+                out.push('\n');
+            }
+        }
+        top += height - first;
+    }
+    screen.set_scrollback(position);
+    out.truncate(out.trim_end().len());
+    out.push('\n');
+    out
 }
 
 /// What is known of a shell that announces its prompts with a marker. Without
@@ -100,11 +130,13 @@ pub struct Prompt {
     pub busy: bool,
     /// A command line waiting for the first prompt.
     pub queued: Option<Vec<u8>>,
+    /// Where the shell last said it was.
+    pub cwd: Option<PathBuf>,
 }
 
 impl Prompt {
     pub fn new(marker: Option<String>) -> Self {
-        Prompt { busy: marker.is_some(), marker, seen: false, queued: None }
+        Prompt { busy: marker.is_some(), marker, seen: false, queued: None, cwd: None }
     }
 
     pub fn is_starting(&self) -> bool {
@@ -126,7 +158,7 @@ pub struct Replies {
 }
 
 /// The OSC number of the prompt marker, followed by a per-shell token so that
-/// text printed by a program is not taken for one.
+/// text printed by a program is not taken for one, and the current directory.
 pub const MARKER_OSC: &str = "7791";
 
 impl vt100::Callbacks for Replies {
@@ -153,11 +185,14 @@ impl vt100::Callbacks for Replies {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        let [number, token] = params else { return };
+        let [number, token, dir @ ..] = params else { return };
         let prompt = &mut self.prompt;
         let ours = prompt.marker.as_ref().is_some_and(|m| m.as_bytes() == *token);
         if *number == MARKER_OSC.as_bytes() && ours {
             prompt.seen = true;
+            // A `;` in the directory's name has split it.
+            let dir = String::from_utf8(dir.join(&b';')).unwrap_or_default();
+            prompt.cwd = (!dir.is_empty()).then(|| dir.into());
             match prompt.queued.take() {
                 Some(line) => drop(self.input.send(crate::Input::Bytes(line))),
                 None => prompt.busy = false,
@@ -171,6 +206,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_covers_scrollback_and_joins_wrapped_lines() {
+        let size = |n| std::num::NonZeroU16::new(n).unwrap();
+        for lines in [0, 1, 2, 3, 4, 7, 9, 30] {
+            let mut parser = vt100::Parser::new(size(4), size(10), 100);
+            let mut want = String::new();
+            for i in 0..lines {
+                let line = if i % 5 == 1 { format!("{i} a long line") } else { format!("{i}") };
+                parser.process(format!("{line}\r\n").as_bytes());
+                want += &(line + "\n");
+            }
+            parser.screen_mut().set_scrollback(2);
+            let before = parser.screen().scrollback();
+            let want = if want.is_empty() { "\n" } else { &want };
+            assert_eq!(text(parser.screen_mut()), want);
+            assert_eq!(parser.screen().scrollback(), before);
+        }
+    }
+
+    #[test]
     fn only_our_marker_ends_busy_and_releases_the_queued_line() {
         let (input, sent) = std::sync::mpsc::channel();
         let replies = Replies { input, prompt: Prompt::new(Some("t0k".into())) };
@@ -182,7 +236,9 @@ mod tests {
         parser.process(b"\x1b]7791;t0k\x07");
         assert!(parser.callbacks().prompt.busy, "now running the queued line");
         assert!(matches!(sent.try_recv(), Ok(crate::Input::Bytes(b)) if b == b"ls\r"));
-        parser.process(b"\x1b]7791;t0k\x1b\\");
+        assert_eq!(parser.callbacks().prompt.cwd, None);
+        parser.process(b"\x1b]7791;t0k;C:\\a;b\x1b\\");
+        assert_eq!(parser.callbacks().prompt.cwd, Some("C:\\a;b".into()));
         assert!(!parser.callbacks().prompt.busy && !parser.callbacks().prompt.is_starting());
     }
 }

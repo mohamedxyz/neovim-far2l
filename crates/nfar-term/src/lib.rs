@@ -8,14 +8,15 @@ mod screen;
 mod sys;
 
 use anyhow::{Context, Result, bail};
-use nfar_core::{CellGrid, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::MouseEventKind;
+use nfar_core::{CellGrid, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use screen::{Prompt, Replies};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,6 +29,11 @@ pub(crate) enum Input {
     /// there is discarded first.
     Fresh(Vec<u8>),
 }
+
+/// Lines kept after they leave the top of the screen.
+const SCROLLBACK: usize = 5000;
+/// Lines per turn of the mouse wheel.
+const WHEEL: isize = 3;
 
 type Parser = vt100::Parser<Replies>;
 type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
@@ -55,6 +61,8 @@ pub struct Shell {
     process: sys::Process,
     wake: Wake,
     closed: Arc<AtomicBool>,
+    /// Whether its line editor takes names that are not valid Unicode.
+    any_bytes: bool,
     /// The user may have left something unfinished at the prompt.
     dirty: bool,
 }
@@ -117,7 +125,8 @@ impl Shell {
 
         let (input, queue) = mpsc::channel();
         let replies = Replies { input: input.clone(), prompt: Prompt::new(marker) };
-        let parser = Arc::new(Mutex::new(Parser::new_with_callbacks(size.0, size.1, 0, replies)));
+        let parser =
+            Arc::new(Mutex::new(Parser::new_with_callbacks(size.0, size.1, SCROLLBACK, replies)));
         let wake: Wake = Arc::new(Mutex::new(Box::new(wake)));
         let closed = Arc::new(AtomicBool::new(false));
         let output = Arc::new(AtomicUsize::new(0));
@@ -161,7 +170,7 @@ impl Shell {
                 if catch_unwind(AssertUnwindSafe(|| parser.process(&chunk[..n]))).is_err() {
                     let (rows, cols) = parser.screen().size();
                     let replies = parser.callbacks().clone();
-                    *parser = Parser::new_with_callbacks(rows, cols, 0, replies);
+                    *parser = Parser::new_with_callbacks(rows, cols, SCROLLBACK, replies);
                 }
                 drop(parser);
                 output.fetch_add(1, Ordering::Relaxed);
@@ -180,7 +189,8 @@ impl Shell {
         });
 
         let master = Some(pair.master);
-        Ok(Shell { master, parser, input, child, process, wake, closed, dirty: false })
+        let any_bytes = sys::takes_any_bytes(program);
+        Ok(Shell { master, parser, input, child, process, wake, closed, any_bytes, dirty: false })
     }
 
     /// Run a command line in `cwd`, exactly as if typed at the prompt. `cwd` is
@@ -193,10 +203,16 @@ impl Shell {
         if !self.is_alive() {
             return;
         }
-        match sys::command_line(cwd, line) {
+        let command = if self.any_bytes || cwd.to_str().is_some() {
+            sys::command_line(cwd, line)
+        } else {
+            Err("this shell cannot be given a directory name that is not valid UTF-8")
+        };
+        match command {
             Ok(bytes) => {
                 let discard = self.dirty && !self.is_busy();
                 let mut parser = lock(&self.parser);
+                parser.screen_mut().set_scrollback(0);
                 let prompt = &mut parser.callbacks_mut().prompt;
                 if prompt.is_starting() {
                     prompt.queued = Some(bytes);
@@ -229,6 +245,34 @@ impl Shell {
         self.is_alive() && lock(&self.parser).callbacks().prompt.is_starting()
     }
 
+    /// The directory the shell itself is in, if that can be told.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        let known = lock(&self.parser).callbacks().prompt.cwd.clone();
+        self.process.cwd(known).filter(|_| self.is_alive())
+    }
+
+    /// The command line in the foreground, if there is one and it can be told.
+    pub fn foreground(&self) -> Option<OsString> {
+        if !self.is_busy() {
+            return None;
+        }
+        self.process.foreground(self.master.as_deref()?)
+    }
+
+    /// Show older output (positive) or newer (negative). Programs that take
+    /// over the whole screen have none.
+    pub fn scroll(&mut self, lines: isize) {
+        let mut parser = lock(&self.parser);
+        let screen = parser.screen_mut();
+        let offset = screen.scrollback().saturating_add_signed(lines);
+        screen.set_scrollback(offset);
+    }
+
+    /// Everything still remembered of the output, as text.
+    pub fn text(&self) -> String {
+        screen::text(lock(&self.parser).screen_mut())
+    }
+
     pub fn grid(&self) -> CellGrid {
         screen::grid(lock(&self.parser).screen())
     }
@@ -248,7 +292,19 @@ impl Shell {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        let app_cursor = lock(&self.parser).screen().application_cursor();
+        let (app_cursor, full_screen, rows) = {
+            let parser = lock(&self.parser);
+            let screen = parser.screen();
+            (screen.application_cursor(), screen.alternate_screen(), screen.size().0.get())
+        };
+        if key.modifiers == KeyModifiers::SHIFT && !full_screen {
+            let page = isize::from(rows as i16 - 1).max(1);
+            match key.code {
+                KeyCode::PageUp => return self.scroll(page),
+                KeyCode::PageDown => return self.scroll(-page),
+                _ => {}
+            }
+        }
         let mut key = key;
         if let KeyCode::Char(c) = key.code {
             key.modifiers = sys::char_mods(c, key.modifiers);
@@ -264,6 +320,39 @@ impl Shell {
             lock(&self.parser).callbacks_mut().prompt.entered();
         }
         self.send(bytes);
+    }
+
+    /// Coordinates are already relative to the grid. A program that asked for
+    /// the mouse gets it; otherwise the wheel scrolls.
+    pub fn mouse(&mut self, event: MouseEvent) {
+        let (mode, encoding, full_screen) = {
+            let parser = lock(&self.parser);
+            let screen = parser.screen();
+            (
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+                screen.alternate_screen(),
+            )
+        };
+        if mode != vt100::MouseProtocolMode::None {
+            if let Some(bytes) = keys::mouse(event, mode, encoding) {
+                self.send(bytes);
+            }
+            return;
+        }
+        let (lines, arrow) = match event.kind {
+            MouseEventKind::ScrollUp => (WHEEL, KeyCode::Up),
+            MouseEventKind::ScrollDown => (-WHEEL, KeyCode::Down),
+            _ => return,
+        };
+        if full_screen {
+            // As terminals do for pagers that know nothing of mice.
+            for _ in 0..WHEEL {
+                self.key(KeyEvent::new(arrow, KeyModifiers::NONE));
+            }
+        } else {
+            self.scroll(lines);
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -283,6 +372,7 @@ impl Shell {
     }
 
     fn send(&self, bytes: Vec<u8>) {
+        lock(&self.parser).screen_mut().set_scrollback(0);
         let _ = self.input.send(Input::Bytes(bytes));
     }
 }

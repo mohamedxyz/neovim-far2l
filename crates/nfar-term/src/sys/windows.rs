@@ -40,6 +40,11 @@ fn system_directory() -> PathBuf {
     }
 }
 
+/// `command_line` checks for itself.
+pub fn takes_any_bytes(_: &Path) -> bool {
+    true
+}
+
 /// Set what the shell is about to inherit or load.
 pub fn prepare() {
     let empty = [0u16];
@@ -120,6 +125,15 @@ impl Process {
     /// only the prompt knows.
     pub fn is_busy(&self, _master: &dyn MasterPty, prompt: &Prompt) -> bool {
         prompt.busy
+    }
+
+    /// Only the prompt knows; PowerShell does not move its process along.
+    pub fn cwd(&self, known: Option<PathBuf>) -> Option<PathBuf> {
+        known
+    }
+
+    pub fn foreground(&self, _: &dyn MasterPty) -> Option<OsString> {
+        None
     }
 
     /// Closing the console ends every program in it, which also happens if we

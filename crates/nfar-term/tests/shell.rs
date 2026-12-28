@@ -1,8 +1,9 @@
-//! Against real `/bin/sh` and `bash`, with a throwaway HOME.
+//! Against real `/bin/sh`, `bash`, `zsh` and `fish`, with a throwaway HOME.
 //! `powershell.rs` is the Windows counterpart.
 #![cfg(unix)]
 
-use nfar_core::{KeyCode, KeyEvent, KeyModifiers as Mods, Rgb};
+use crossterm::event::MouseEventKind;
+use nfar_core::{KeyCode, KeyEvent, KeyModifiers as Mods, MouseEvent, Rgb};
 use nfar_term::{Shell, quote};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -14,6 +15,23 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const SHELLS: [&str; 2] = ["/bin/sh", "/bin/bash"];
+
+/// Those two, and `zsh` and `fish` where installed. GitHub's Linux must have both.
+fn shells() -> Vec<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut found: Vec<String> = SHELLS.map(String::from).into();
+    for name in ["zsh", "fish"] {
+        let at = std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file());
+        match at {
+            Some(program) => found.push(program.to_str().unwrap().into()),
+            None if cfg!(target_os = "linux") => {
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{name} is not installed");
+            }
+            None => {}
+        }
+    }
+    found
+}
 const DEADLINE: Duration = Duration::from_secs(15);
 
 fn wait<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
@@ -40,11 +58,21 @@ fn start(program: &str) -> Term {
 fn start_in(program: &str, locale: &str) -> Term {
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join(".bashrc"), "PS1='READY$ '\nFROM_RC=loaded\n").unwrap();
+    fs::write(home.path().join(".zshrc"), "PS1='READY$ '\n").unwrap();
+    fs::create_dir_all(home.path().join(".config/fish")).unwrap();
+    fs::write(
+        home.path().join(".config/fish/config.fish"),
+        "set -g fish_greeting\nfunction fish_prompt; echo -n 'READY$ '; end\n",
+    )
+    .unwrap();
     let env: Vec<(OsString, Option<OsString>)> = [
         ("HOME", Some(home.path().into())),
         ("PS1", Some("READY$ ".into())),
         ("LC_ALL", Some(locale.into())),
         ("ENV", None),
+        ("ZDOTDIR", None),
+        ("XDG_CONFIG_HOME", None),
+        ("XDG_DATA_HOME", None),
         ("INPUTRC", None),
         ("PROMPT_COMMAND", None),
     ]
@@ -126,11 +154,21 @@ fn runs_commands_in_awkward_directories() {
     if cfg!(target_os = "linux") {
         names.push(OsString::from_vec(b"raw\xff".to_vec()));
     }
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         for name in &names {
             let dir = t.path(name);
             fs::create_dir(&dir).unwrap();
+            if name.to_str().is_none() && !SHELLS.contains(&program.as_str()) {
+                // What fish would make of it.
+                fs::create_dir(t.path("raw")).unwrap();
+                t.shell.run(&dir, "echo here >mark");
+                t.see("command not run");
+                t.shell.run(&t.path(""), "echo after >ok");
+                t.wrote(&t.path("ok"), b"after\n");
+                assert!(!t.path("raw").join("mark").exists());
+                continue;
+            }
             t.shell.run(&dir, "echo here >mark");
             t.wrote(&dir.join("mark"), b"here\n");
         }
@@ -138,9 +176,61 @@ fn runs_commands_in_awkward_directories() {
 }
 
 #[test]
+fn knows_where_the_shell_is_and_what_it_runs() {
+    for program in shells() {
+        let mut t = start(&program);
+        fs::create_dir(t.path("some dir")).unwrap();
+        let dir = t.path("some dir").canonicalize().unwrap();
+        t.typed("cd 'some dir'\n");
+        wait("the new directory", || (t.shell.cwd()? == dir).then_some(()));
+        assert_eq!(t.shell.foreground(), None);
+        t.typed("sleep 30\n");
+        wait("a foreground job", || t.shell.is_busy().then_some(()));
+        if cfg!(target_os = "linux") {
+            wait("its name", || (t.shell.foreground()? == "sleep 30").then_some(()));
+        }
+    }
+}
+
+#[test]
+fn output_scrolls_back() {
+    let mut t = start("/bin/bash");
+    t.typed("seq -f 'line %g.' 1 300\n");
+    t.see("line 300.");
+    let shift = |code| KeyEvent::new(code, Mods::SHIFT);
+    t.shell.key(shift(KeyCode::PageUp));
+    assert!(!t.screen().contains("line 300.") && t.shell.grid().cursor.is_none());
+    t.shell.key(shift(KeyCode::PageDown));
+    t.see("line 300.");
+    let wheel = |kind| MouseEvent { kind, column: 0, row: 0, modifiers: Mods::NONE };
+    t.shell.mouse(wheel(MouseEventKind::ScrollUp));
+    t.shell.scroll(10_000);
+    t.see("line 1.");
+    t.typed("x");
+    t.see("line 300.");
+    let text = t.shell.text();
+    assert!(text.contains("line 1.\nline 2.\n") && text.contains("line 299.\nline 300.\n"));
+
+    // A pager without mouse support gets arrow keys; one with it, the events.
+    t.shell.key(KeyEvent::new(KeyCode::Backspace, Mods::NONE));
+    t.typed("printf '\\033[?1049h'; cat -v\n");
+    wait("cat", || t.shell.is_busy().then_some(()));
+    t.shell.mouse(wheel(MouseEventKind::ScrollDown));
+    t.see("^[[B^[[B^[[B");
+    t.ctrl('c');
+    wait("an idle shell", || (!t.shell.is_busy()).then_some(()));
+    std::thread::sleep(Duration::from_millis(100));
+    t.typed("printf '\\033[?1000h\\033[?1006hreading'; cat -v\n");
+    t.see("reading");
+    wait("cat", || t.shell.is_busy().then_some(()));
+    t.shell.mouse(wheel(MouseEventKind::ScrollDown));
+    t.see("^[[<65;1;1M");
+}
+
+#[test]
 fn a_failed_cd_runs_nothing() {
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         let home = t.path("");
         for line in ["touch bad1", "true; touch bad2", "false || touch bad3", "true & touch bad4"] {
             t.shell.run(&t.path("missing"), line);
@@ -170,8 +260,8 @@ fn unsafe_directory_is_refused_visibly() {
 
 #[test]
 fn half_typed_input_is_discarded_before_running() {
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         t.typed("touch oops ");
         t.see("touch oops");
         t.shell.run(&t.path(""), "echo fine >ok");
@@ -182,8 +272,8 @@ fn half_typed_input_is_discarded_before_running() {
 
 #[test]
 fn an_unfinished_quote_cannot_turn_a_directory_name_into_commands() {
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         let dir = t.path("x; touch pwned; y");
         fs::create_dir(&dir).unwrap();
         // Left open by an earlier command line.
@@ -201,11 +291,11 @@ fn an_unfinished_quote_cannot_turn_a_directory_name_into_commands() {
 #[test]
 fn quoting_is_byte_exact() {
     let odd = OsString::from_vec(b"a'b\\c\\\\ $x `y` \"z\"\n\t\xff'".to_vec());
-    for program in SHELLS {
+    for program in shells() {
         let home = tempfile::tempdir().unwrap();
         let mut script = OsString::from("printf %s ");
         script.push(quote(&odd));
-        let out = std::process::Command::new(program)
+        let out = std::process::Command::new(&program)
             .arg("-c")
             .arg(script)
             .current_dir(&home)
@@ -271,8 +361,8 @@ fn paste_does_not_run_in_bash() {
 
 #[test]
 fn busy_exit_and_wake() {
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         wait("an idle shell", || (!t.shell.is_busy()).then_some(()));
         t.typed("sleep 30\n");
         wait("a foreground job", || t.shell.is_busy().then_some(()));
@@ -315,8 +405,8 @@ fn drop_kills_the_shell_and_its_jobs() {
 
 #[test]
 fn half_typed_input_survives_drop_unexecuted() {
-    for program in SHELLS {
-        let mut t = start(program);
+    for program in shells() {
+        let mut t = start(&program);
         t.typed("touch never");
         t.see("touch never");
         let Term { shell, home, .. } = t;

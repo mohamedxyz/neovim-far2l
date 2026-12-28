@@ -438,3 +438,27 @@ fn programs_with_their_own_window_outlive_the_shell() {
 fn a_bad_directory_is_an_error() {
     assert!(Shell::spawn(Path::new("Z:\\no\\such\\dir"), 80, 24, || {}).is_err());
 }
+
+#[test]
+fn knows_where_the_shell_is_and_scrolls_back() {
+    for program in shells() {
+        let mut t = start(&program);
+        let dir = t.path("some; dir \u{436}");
+        fs::create_dir(&dir).unwrap();
+        t.run(&dir, "1..200 | ForEach-Object { \"line $_.\" }");
+        t.see("line 200.");
+        t.idle();
+        // Short 8.3 names in the temporary path are kept or not; compare the end.
+        t.until("the new directory", |t| {
+            t.shell.cwd().is_some_and(|d| d.file_name() == dir.file_name())
+        });
+        t.key(KeyCode::PageUp, Mods::SHIFT);
+        assert!(!t.screen().contains("line 200."), "{}", t.screen());
+        t.key(KeyCode::PageDown, Mods::SHIFT);
+        t.see("line 200.");
+        let text = t.shell.text();
+        assert!(text.contains("line 1.\nline 2.\n"), "{text}");
+        t.typed("cd HKCU:\\\n");
+        t.until("no directory", |t| t.shell.cwd().is_none());
+    }
+}

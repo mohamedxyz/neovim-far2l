@@ -29,6 +29,12 @@ pub fn default_shell() -> PathBuf {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// zsh refuses to be typed bytes that are not UTF-8. fish drops them, and might
+/// so end up in another directory.
+pub fn takes_any_bytes(shell: &Path) -> bool {
+    !matches!(shell.file_name().map(OsStrExt::as_bytes), Some(b"zsh" | b"fish"))
+}
+
 pub fn prepare() {}
 
 /// Returns the prompt marker; the process group says all there is to know here.
@@ -96,6 +102,22 @@ impl Process {
         master.process_group_leader().is_some_and(|group| group != self.0)
     }
 
+    pub fn cwd(&self, _: Option<PathBuf>) -> Option<PathBuf> {
+        directory_of(self.0)
+    }
+
+    /// What was started, as far as the process list knows.
+    pub fn foreground(&self, master: &dyn MasterPty) -> Option<OsString> {
+        let group = master.process_group_leader().filter(|&g| g != self.0)?;
+        // Only Linux has this file.
+        let mut line = std::fs::read(format!("/proc/{group}/cmdline")).ok()?;
+        while line.ends_with(b"\0") {
+            line.pop();
+        }
+        line.iter_mut().filter(|b| **b == 0).for_each(|b| *b = b' ');
+        (!line.is_empty()).then(|| OsString::from_vec(line))
+    }
+
     pub fn shutdown(
         &self,
         master: Box<dyn MasterPty + Send>,
@@ -127,6 +149,28 @@ impl Process {
             let _ = child.wait();
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn directory_of(process: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{process}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn directory_of(process: libc::pid_t) -> Option<PathBuf> {
+    // SAFETY: plain data, for which all zeros is valid.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    let out = (&raw mut info).cast();
+    // SAFETY: the buffer and its size match.
+    let got = unsafe { libc::proc_pidinfo(process, libc::PROC_PIDVNODEPATHINFO, 0, out, size) };
+    if got < size {
+        return None;
+    }
+    let path = (&raw const info.pvi_cdir.vip_path).cast::<libc::c_char>();
+    // SAFETY: the kernel terminates the path, within the zeroed buffer.
+    let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+    (!path.is_empty()).then(|| OsStr::from_bytes(path).into())
 }
 
 /// Whether `line` can follow `cd dir &&` as it is. Anything that might chain

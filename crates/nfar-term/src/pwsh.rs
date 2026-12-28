@@ -101,7 +101,7 @@ pub fn launch_line(name: &str) -> Option<String> {
 }
 
 /// Run after the profile: wraps whatever `prompt` it left so that each prompt
-/// also prints an invisible marker. `$?` is restored for prompts that show the
+/// also prints an invisible marker with the current directory. `$?` is restored for prompts that show the
 /// last result. No double quotes, which keeps the command line simple.
 pub fn hook(token: &str) -> String {
     format!(
@@ -111,7 +111,9 @@ pub fn hook(token: &str) -> String {
          if (-not $nfarOk) {{ Write-Error 'nfar' -ErrorAction Ignore }}; \
          $nfarText = -join @(& $global:__nfarPrompt); \
          if (-not $nfarText) {{ $nfarText = 'PS> ' }}; \
-         [string][char]27 + ']{MARKER_OSC};{token}' + [char]7 + $nfarText }}"
+         $nfarDir = ''; \
+         if ($PWD.Provider.Name -eq 'FileSystem') {{ $nfarDir = $PWD.ProviderPath }}; \
+         [string][char]27 + ']{MARKER_OSC};{token};' + $nfarDir + [char]7 + $nfarText }}"
     )
 }
 
