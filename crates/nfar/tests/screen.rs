@@ -1312,3 +1312,19 @@ fn a_reread_does_not_drop_the_way_to_another_folder() {
     app.wait("inner.txt");
     app.quit();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_late_file_does_not_open_once_the_user_moved_on() {
+    let Some(mut app) = on_another_machine() else { return };
+    app.send("\x1b[F");
+    server(&app, "-STOP");
+    app.send(F4);
+    app.wait("Reading");
+    app.send("\t");
+    server(&app, "-CONT");
+    app.wait_gone("Reading");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(app.text().contains("5Copy"), "{}", app.text());
+    app.quit();
+}

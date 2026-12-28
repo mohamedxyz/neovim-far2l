@@ -165,8 +165,14 @@ impl App {
             self.lent.push(copy);
             return;
         }
-        // Something else has come up while it was on its way.
-        if self.editor.is_some() || self.overlay.is_some() {
+        // Something else has come up, or the user has gone elsewhere, while it was
+        // on its way. An editor now would take keys meant for something else.
+        if self.editor.is_some()
+            || self.overlay.is_some()
+            || self.visible == [false; 2]
+            || self.job.as_ref().is_some_and(|job| !job.background)
+            || path.parent() != Some(&self.panel().dir)
+        {
             return;
         }
         let read_only = matches!(Place::of(&path), Place::Archive { .. });
