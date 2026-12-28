@@ -720,6 +720,7 @@ fn zip_lies_are_errors() {
 }
 
 /// Runs a tool in `dir`, or says that it is not here.
+#[cfg(unix)]
 fn tool(dir: &Path, program: &str, args: &[&str]) -> bool {
     match Command::new(program).args(args).current_dir(dir).output() {
         Ok(out) => {
