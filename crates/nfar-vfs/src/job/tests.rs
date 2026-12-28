@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 #[derive(Clone)]
@@ -23,6 +24,10 @@ struct State {
     failures: Vec<(&'static str, Vec<u8>, u32)>,
     delay: Duration,
     panics: bool,
+    /// What a file becomes just after it has been read for the first time.
+    edits: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What every entry says about when it was last written.
+    modified: Option<SystemTime>,
 }
 
 /// A machine or an archive in memory.
@@ -113,7 +118,8 @@ impl Files for Memory {
     fn list(&self, dir: &[u8]) -> io::Result<Vec<Item>> {
         let mut state = self.0.lock().unwrap();
         Self::trip(&mut state, "list", dir)?;
-        let real = state.nodes.iter().filter_map(|(p, n)| child(dir, p).map(|name| item(name, n)));
+        let when = |name, node| Item { modified: state.modified, ..item(name, node) };
+        let real = state.nodes.iter().filter_map(|(p, n)| child(dir, p).map(|name| when(name, n)));
         let claimed = state.claims.iter().filter(|c| c.0 == dir).map(|c| c.1.clone());
         Ok(real.chain(claimed).collect())
     }
@@ -127,19 +133,24 @@ impl Files for Memory {
         assert!(!state.panics, "as asked");
         let node = state.nodes.get(path).ok_or(io::Error::from(ErrorKind::NotFound))?;
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-        Ok(item(name, node))
+        Ok(Item { modified: state.modified, ..item(name, node) })
     }
 
     fn read(&self, path: &[u8]) -> io::Result<Box<dyn Read + Send>> {
         let mut state = self.0.lock().unwrap();
         Self::trip(&mut state, "read", path)?;
         let drops = Self::trip(&mut state, "read half", path).is_err();
-        match state.nodes.get(path) {
-            Some(Node::File(data, _)) => {
-                Ok(Box::new(Slow(io::Cursor::new(data.clone()), state.delay, drops)))
-            }
-            _ => Err(ErrorKind::NotFound.into()),
+        let delay = state.delay;
+        let Some(Node::File(data, _)) = state.nodes.get_mut(path) else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        let content = io::Cursor::new(data.clone());
+        if let Some(at) = state.edits.iter().position(|e| e.0 == path) {
+            let after = state.edits.remove(at).1;
+            let Some(Node::File(data, _)) = state.nodes.get_mut(path) else { unreachable!() };
+            *data = after;
         }
+        Ok(Box::new(Slow(content, delay, drops)))
     }
 
     fn read_link(&self, path: &[u8]) -> io::Result<Vec<u8>> {
@@ -808,4 +819,37 @@ fn names_that_differ_to_the_target_are_two_files() {
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(world.machine.data("/d/report/x"), b"report");
     assert_eq!(world.machine.data("/d/\u{fc}/x"), "\u{fc}".as_bytes());
+}
+
+#[test]
+fn a_source_written_to_during_a_move_is_kept_however_it_is_dated() {
+    let now = SystemTime::now();
+    let ahead = now + Duration::from_secs(3600);
+    // A time within the second, one that a clock which is ahead gave, and none.
+    for modified in [Some(now), Some(ahead), None] {
+        let world = World::new(&[("/db", file("old"))]);
+        let mut state = world.machine.0.lock().unwrap();
+        state.modified = modified;
+        state.edits.push((b"/db".to_vec(), b"new".to_vec()));
+        drop(state);
+        let report = world.run(moving("ssh://h/db", "ssh://o/"), &[], &[]);
+        assert_eq!(report.errors, [CHANGED], "{modified:?}");
+        assert_eq!(world.machine.data("/db"), b"new");
+    }
+}
+
+#[test]
+fn a_big_file_that_was_just_written_is_not_read_twice_but_kept() {
+    let big = Node::File(vec![7; COMPARED as usize + 1], 0o644);
+    let world = World::new(&[("/big", big)]);
+    let report = world.run(moving("ssh://h/big", "ssh://o/"), &[], &[]);
+    assert_eq!(report.errors, [TOO_NEW]);
+    assert!(world.machine.has("/big") && world.other.has("/big"));
+
+    // An old date is taken at its word.
+    let old = SystemTime::now() - Duration::from_secs(60);
+    world.machine.0.lock().unwrap().modified = Some(old);
+    let report = world.run(moving("ssh://h/big", "ssh://o/again"), &[], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(!world.machine.has("/big"));
 }

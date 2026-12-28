@@ -1,12 +1,15 @@
 //! Copy and move.
 
 use super::{
-    Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY, READ_ONLY_SOURCE, SAME_FILE,
-    Side, SideKind, UNPROVEN, may_create, one_machine, printable,
+    CHANGED, COMPARED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY,
+    READ_ONLY_SOURCE, SAME_FILE, Side, SideKind, TOO_NEW, UNPROVEN, may_create, one_machine,
+    printable,
 };
 use crate::files::{Item, ItemKind, NewFile, is_plain_name, set_mode, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// The most read at once, so that cancelling and progress stay lively.
 const CHUNK: usize = 64 * 1024;
@@ -145,6 +148,52 @@ fn find(side: &Side, dir: &[u8], name: &[u8], depth: usize) -> io::Result<Option
         }
     }
     Ok(None)
+}
+
+/// Read `source` again and compare it with the copy at `target`.
+fn unchanged(
+    Ends { from, to, .. }: Ends,
+    source: &[u8],
+    target: &[u8],
+    item: &Item,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let changed = || Err(io::Error::other(CHANGED));
+    if matches!(item.kind, ItemKind::Link { .. }) {
+        let same = from.files.read_link(source)? == to.files.read_link(target)?;
+        return if same { Ok(()) } else { changed() };
+    }
+    if item.size > COMPARED {
+        return Err(io::Error::other(TOO_NEW));
+    }
+    let (mut old, mut new) = (from.files.read(source)?, to.files.read(target)?);
+    let (mut a, mut b) = (vec![0; CHUNK], vec![0; CHUNK]);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = read_full(&mut *old, &mut a)?;
+        if read_full(&mut *new, &mut b)? != n || a[..n] != b[..n] {
+            return changed();
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Fill `buf`, stopping short only at the end.
+fn read_full(from: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match from.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// `path` with links in its folders resolved, to compare places.
@@ -497,6 +546,7 @@ impl Job {
                 Err(e) => return Err(fail(from, source, e)),
             }
         }
+        let began = SystemTime::now();
         let before = self.progress.bytes_done;
         let temp = match item.kind {
             ItemKind::Link { .. } => self.copy_link(ends, source, target),
@@ -527,10 +577,16 @@ impl Job {
             self.refuse(Some(&from.shown(source)), UNPROVEN)?;
             return Ok(Some(false));
         }
+        // A size and a time to the second can stay as they were through a write.
+        let fresh = item.modified.is_none_or(|t| t + Duration::from_secs(2) >= began);
+        let cancel = self.cancel.clone();
         let removed = self.attempt(from, source, || {
             let now = from.files.stat(source)?;
             if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
-                return Err(io::Error::other("source changed while being moved; it was kept"));
+                return Err(io::Error::other(CHANGED));
+            }
+            if fresh {
+                unchanged(ends, source, target, item, &cancel)?;
             }
             from.files.remove(source, false)
         })?;

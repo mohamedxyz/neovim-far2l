@@ -32,6 +32,10 @@ const NO_TRASH: &str = "There is no trash here. Delete for good instead.";
 const SAME_FILE: &str = "source and target are the same file";
 const INTO_ITSELF: &str = "cannot copy or move a directory into itself";
 const UNPROVEN: &str = "cannot tell whether this is also the new file, so it was kept";
+const CHANGED: &str = "source changed while being moved; it was kept";
+const TOO_NEW: &str = "written to just before the move, and too big to read again; it was kept";
+/// The most read again to make sure that a source has not changed.
+const COMPARED: u64 = 16 << 20;
 /// Deeper than any real tree; a lying server could otherwise go on for ever.
 const DEPTH: usize = 512;
 
