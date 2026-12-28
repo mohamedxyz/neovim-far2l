@@ -351,20 +351,37 @@ fn totals_line<'a>(entries: impl Iterator<Item = &'a FileEntry>) -> String {
     format!(" {} ", strings::totals(&draw::grouped(bytes), files))
 }
 
+/// The fewest letters of a branch name that still tell which it is.
+const NAME_KEPT: usize = 6;
+
+/// `note` in at most `room` columns: its first word, the branch name, gives way
+/// with `…` while enough of it stays. `None` if it cannot be shown.
+fn fit_note(note: &str, room: usize) -> Option<String> {
+    if note.is_empty() {
+        return None;
+    }
+    if text::width(note) <= room {
+        return Some(note.to_owned());
+    }
+    let (name, rest) = note.split_at(note.find(' ').unwrap_or(note.len()));
+    let kept = text::clip(name, room.checked_sub(text::width(rest) + 1)?);
+    (text::width(kept) >= NAME_KEPT).then(|| format!("{kept}…{rest}"))
+}
+
 /// The folder's own totals on the bottom border, and the note at its left.
 fn totals(area: Rect, buf: &mut Buffer, state: &PanelState) {
     let line = totals_line(state.entries.iter().filter(|e| !e.is_dir));
     let inner = usize::from(area.width - 2);
     let y = area.bottom() - 1;
     let note = text::display_name(OsStr::new(&state.note));
-    let taken = text::width(&note) + 2;
-    let spare = inner.checked_sub(taken + text::width(&line));
-    let Some(spare) = spare.filter(|_| !note.is_empty()) else {
+    let room = inner.checked_sub(text::width(&line) + 2);
+    let Some(note) = room.and_then(|room| fit_note(&note, room)) else {
         draw::centered(buf, area.x + 1, y, inner, &line, theme::PANEL);
         return;
     };
+    let taken = text::width(&note) + 2;
     // A stretch of border leads up to the note, unless that costs its place.
-    let lead = spare.min(1);
+    let lead = (inner - taken - text::width(&line)).min(1);
     draw::put(buf, area.x + 1 + lead as u16, y, &format!(" {note} "), taken, theme::PANEL);
     // The totals stay in the middle unless the note reaches that far.
     let at = ((inner - text::width(&line)) / 2).max(lead + taken);
