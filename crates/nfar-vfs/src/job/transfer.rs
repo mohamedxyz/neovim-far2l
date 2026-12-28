@@ -1,10 +1,10 @@
 //! Copy and move.
 
 use super::{
-    Cancelled, Conflict, DEPTH, Flow, Job, READ_ONLY, READ_ONLY_SOURCE, Side, SideKind, may_create,
-    one_machine, printable,
+    Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY, READ_ONLY_SOURCE, SAME_FILE,
+    Side, SideKind, UNPROVEN, may_create, one_machine, printable,
 };
-use crate::files::{Item, ItemKind, NewFile, set_mode, temp_beside};
+use crate::files::{Item, ItemKind, NewFile, is_plain_name, set_mode, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 
@@ -89,6 +89,62 @@ fn worth_copying(side: &Side, e: &io::Error) -> bool {
         // Servers often say no more than "failure" for another filesystem.
         _ => side.kind == SideKind::Machine,
     }
+}
+
+/// Whether the file at `source` is the one a new file at `target` would
+/// replace, which the spelling of two sides cannot tell.
+enum Same {
+    No,
+    Yes,
+    Unknown,
+}
+
+/// `temp` was just written beside `target`: if it shows up beside `source` too,
+/// both are in one folder, and then only two listed names are two files.
+fn same_file(
+    Ends { from, to, .. }: Ends,
+    source: &[u8],
+    target: &[u8],
+    temp: &[u8],
+    existed: bool,
+) -> Same {
+    // Nothing is ever written into an archive.
+    if from.kind == SideKind::Archive {
+        return Same::No;
+    }
+    let folder = from.parent(source);
+    match from.files.stat(&from.join(folder, to.name(temp))) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Same::No,
+        Err(_) => return Same::Unknown,
+        Ok(_) => {}
+    }
+    // Nothing was there, so it was not the source.
+    if !existed {
+        return Same::No;
+    }
+    let (old, new) = (from.name(source), to.name(target));
+    let listed = from.files.list(folder).unwrap_or_default();
+    let is_listed = |name| listed.iter().any(|item| item.name == name);
+    if old != new && is_listed(old) && is_listed(new) { Same::No } else { Same::Yes }
+}
+
+/// Whether `name` is anywhere under `dir`, and if so whether right in it.
+fn find(side: &Side, dir: &[u8], name: &[u8], depth: usize) -> io::Result<Option<bool>> {
+    let items = side.files.list(dir)?;
+    if items.iter().any(|item| item.name == name) {
+        return Ok(Some(true));
+    }
+    for item in items {
+        let folder = item.kind == ItemKind::Folder && is_plain_name(&item.name);
+        if folder && depth < DEPTH {
+            // What cannot be listed cannot be copied into either.
+            let below = find(side, &side.join(dir, &item.name), name, depth + 1);
+            if matches!(below, Ok(Some(_))) {
+                return Ok(Some(false));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `path` with links in its folders resolved, to compare places.
@@ -349,6 +405,15 @@ impl Job {
                 Err(e) => return Err(fail(to, target, e)),
             }
         }
+        // Deeper down, the target is inside one that has been looked at.
+        if depth == 0
+            && let Err(e) = self.apart(ends, source, target, absent)
+        {
+            if absent {
+                let _ = to.files.remove(target, true);
+            }
+            return Err(e);
+        }
         for name in names {
             if !may_create(to, &name) {
                 let why = format!("refusing the name \"{}\"", printable(&name));
@@ -367,6 +432,35 @@ impl Job {
             complete = self.attempt(from, source, || from.files.remove(source, true))?.is_some();
         }
         Ok(Some(complete))
+    }
+
+    /// Make sure that the folder `target` is neither `source` nor inside it,
+    /// by looking all through `source` for a file put into `target`. Names
+    /// cannot tell: one folder may be reached in many ways.
+    fn apart(
+        &self,
+        Ends { mv, from, to }: Ends,
+        source: &[u8],
+        target: &[u8],
+        absent: bool,
+    ) -> Result<(), Fail> {
+        if from.kind == SideKind::Archive {
+            return Ok(());
+        }
+        let path = temp_beside(to.disk(), &to.join(target, b"probe"));
+        let probe = Temp { side: to, path, keep: false };
+        if let Err(e) = to.files.write(&probe.path, &mut io::empty(), NewFile::default()) {
+            // A folder that was there already might be the source itself,
+            // and a move would then take it away.
+            return if mv && !absent { Err(fail(to, target, e)) } else { Ok(()) };
+        }
+        self.check()?;
+        match find(from, source, to.name(&probe.path), 0) {
+            Ok(Some(true)) if !absent => Err(fail(from, source, SAME_FILE)),
+            Ok(Some(_)) => Err(fail(from, source, INTO_ITSELF)),
+            Ok(None) => Ok(()),
+            Err(e) => Err(fail(from, source, e)),
+        }
     }
 
     /// Anything that is not a folder to be descended into.
@@ -411,6 +505,10 @@ impl Job {
         // What did not arrive is not counted.
         let mut temp = temp.inspect_err(|_| self.progress.bytes_done = before)?;
         self.check()?;
+        let same = same_file(ends, source, target, &temp.path, overwrite);
+        if matches!(same, Same::Yes) {
+            return Err(fail(from, source, SAME_FILE));
+        }
         match to.files.rename(&temp.path, target, overwrite) {
             Ok(()) => temp.keep = true,
             Err(e) if !overwrite && e.kind() == ErrorKind::AlreadyExists => {
@@ -424,6 +522,10 @@ impl Job {
         self.tick();
         if !mv {
             return Ok(Some(true));
+        }
+        if matches!(same, Same::Unknown) {
+            self.refuse(Some(&from.shown(source)), UNPROVEN)?;
+            return Ok(Some(false));
         }
         let removed = self.attempt(from, source, || {
             let now = from.files.stat(source)?;

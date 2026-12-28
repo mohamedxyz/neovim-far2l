@@ -119,7 +119,11 @@ impl Files for Memory {
     }
 
     fn stat(&self, path: &[u8]) -> io::Result<Item> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        // Looking for another job's temporary file, by the folder it would be in.
+        if let Some(at) = path.windows(7).position(|w| w == b"/.nfar-") {
+            Self::trip(&mut state, "probe", &path[..at.max(1)])?;
+        }
         assert!(!state.panics, "as asked");
         let node = state.nodes.get(path).ok_or(io::Error::from(ErrorKind::NotFound))?;
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
@@ -200,8 +204,11 @@ impl Files for Memory {
     }
 }
 
-/// `ssh://h/...` is the machine, `arc:/...` the archive, the rest the disk.
+/// `ssh://h/...` is the machine, also known as `ssh://me@h/...`; `ssh://o/...`
+/// another one; `ssh://d/...` this disk seen as a machine; `arc:/...` the
+/// archive; and the rest the disk.
 struct World {
+    other: Arc<Memory>,
     machine: Arc<Memory>,
     archive: Arc<Memory>,
     disk: TempDir,
@@ -210,6 +217,7 @@ struct World {
 impl World {
     fn new(nodes: &[(&str, Node)]) -> World {
         World {
+            other: Arc::new(Memory::with(&[])),
             machine: Arc::new(Memory::with(nodes)),
             archive: Arc::new(Memory::with(nodes)),
             disk: TempDir::new().unwrap(),
@@ -221,19 +229,25 @@ impl World {
     }
 
     fn start(&self, request: JobRequest) -> (Receiver<JobEvent>, Arc<AtomicBool>) {
-        let (machine, archive) = (self.machine.clone(), self.archive.clone());
+        let memory = |m: &Arc<Memory>| -> Arc<dyn Files> { m.clone() };
+        let sides = [
+            ("ssh://h", memory(&self.machine), SideKind::Machine),
+            ("ssh://me@h", memory(&self.machine), SideKind::Machine),
+            ("ssh://o", memory(&self.other), SideKind::Machine),
+            ("ssh://d", Arc::new(Disk), SideKind::Machine),
+            ("arc:", memory(&self.archive), SideKind::Archive),
+        ];
         let open = move |path: &Path| -> Opened {
             let text = path.to_str().unwrap();
-            let (files, kind, base, inner): (Arc<dyn Files>, _, _, _) =
-                if let Some(rest) = text.strip_prefix("ssh://h") {
-                    let rest = format!("/{}", rest.trim_matches('/'));
-                    (machine.clone(), SideKind::Machine, "ssh://h", rest)
-                } else if let Some(rest) = text.strip_prefix("arc:") {
-                    let rest = format!("/{}", rest.trim_matches('/'));
-                    (archive.clone(), SideKind::Archive, "arc:", rest)
-                } else {
-                    (Arc::new(Disk), SideKind::Disk, "", text.to_owned())
-                };
+            let found = sides.iter().find_map(|(base, files, kind)| {
+                let rest =
+                    text.strip_prefix(base).filter(|r| r.is_empty() || r.starts_with('/'))?;
+                Some((base, files, kind, format!("/{}", rest.trim_matches('/'))))
+            });
+            let (files, kind, base, inner) = match found {
+                Some((base, files, kind, inner)) => (files.clone(), *kind, *base, inner),
+                None => (Arc::new(Disk) as Arc<dyn Files>, SideKind::Disk, "", text.to_owned()),
+            };
             Ok((Side { files, kind, base: base.into() }, inner.into_bytes()))
         };
         let (tx, rx) = mpsc::channel();
@@ -604,4 +618,86 @@ fn an_archive_file_as_a_destination_is_a_file_unless_a_slash_follows() {
     let over = real_run(copy(&notes, &zip), &[ConflictReply::Overwrite]);
     assert_eq!((over.conflicts, over.errors.len()), (1, 0), "{over:?}");
     assert_eq!(fs::read(&zip).unwrap(), b"n");
+}
+
+/// A tree as text: every path, with what is in the files.
+fn everything(dir: &Path) -> Vec<String> {
+    let show = |n: String| match fs::read_to_string(dir.join(&n)) {
+        Ok(text) => format!("{n}={text}"),
+        Err(_) => n,
+    };
+    names(dir).into_iter().map(show).collect()
+}
+
+#[test]
+fn one_folder_under_two_names_loses_nothing() {
+    let mut nodes = tree();
+    nodes.push(("/f", file("precious")));
+    nodes.push(("/empty", Node::Folder));
+    let world = World::new(&nodes);
+    let before = world.machine.paths();
+    let same = "source and target are the same file";
+    for (source, dest) in [
+        ("ssh://h/f", "ssh://me@h/"),
+        ("ssh://h/d", "ssh://me@h/"),
+        ("ssh://h/empty", "ssh://me@h/"),
+    ] {
+        let report = world.run(moving(source, dest), &[ConflictReply::OverwriteAll], &[]);
+        assert_eq!(report.errors, [same], "{source}");
+        assert_eq!(world.machine.paths(), before, "{source}");
+        assert_eq!(world.machine.data("/f"), b"precious");
+    }
+
+    // The disk, and the same folder reached as a machine.
+    fs::write(world.path("local"), "data").unwrap();
+    let dest = format!("ssh://d{}", world.disk.path().display());
+    for request in [moving(world.path("local"), &dest), copy(world.path("local"), &dest)] {
+        let report = world.run(request, &[ConflictReply::Overwrite], &[]);
+        assert_eq!(report.errors, [same]);
+        assert_eq!(everything(world.disk.path()), ["local=data"]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_folder_does_not_go_into_itself_under_another_name() {
+    let mut nodes = tree();
+    nodes.push(("/d/sub/in", Node::Folder));
+    let world = World::new(&nodes);
+    let before = world.machine.paths();
+    for dest in ["ssh://me@h/d", "ssh://me@h/d/sub/in", "ssh://me@h/d/sub/new"] {
+        for request in [copy("ssh://h/d", dest), moving("ssh://h/d", dest)] {
+            let report = world.run(request, &[ConflictReply::OverwriteAll], &[]);
+            assert_eq!(report.errors, ["cannot copy or move a directory into itself"], "{dest}");
+            assert_eq!(world.machine.paths(), before, "{dest}");
+        }
+    }
+
+    // A part of the source mounted elsewhere, so no names give it away.
+    fs::create_dir_all(world.path("s/a/b")).unwrap();
+    std::os::unix::fs::symlink(world.path("s/a/b"), world.path("mount")).unwrap();
+    let source = format!("ssh://d{}", world.path("s").display());
+    let report = world.run(copy(&source, world.path("mount")), &[], &[]);
+    assert_eq!(report.errors, ["cannot copy or move a directory into itself"]);
+    assert_eq!(everything(&world.path("s")), ["a", "a/b"]);
+}
+
+#[test]
+fn a_new_name_in_the_same_folder_still_works() {
+    let world = World::new(&[("/f", file("f")), ("/g", file("g"))]);
+    world.run(moving("ssh://h/f", "ssh://me@h/new"), &[], &[]);
+    let report = world.run(moving("ssh://h/new", "ssh://me@h/g"), &[ConflictReply::Overwrite], &[]);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(world.machine.paths(), ["/", "/g"]);
+    assert_eq!(world.machine.data("/g"), b"f");
+}
+
+#[test]
+fn a_source_that_cannot_be_told_from_the_target_is_kept() {
+    let world = World::new(&[("/f", file("data"))]);
+    world.machine.fail("probe", "/", 1);
+    let report = world.run(moving("ssh://h/f", "ssh://o/"), &[], &[]);
+    assert_eq!(report.errors, [UNPROVEN]);
+    assert_eq!(world.machine.data("/f"), b"data");
+    assert_eq!(world.other.data("/f"), b"data");
 }

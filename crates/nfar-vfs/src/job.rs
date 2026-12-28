@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 const READ_ONLY_SOURCE: &str = "Archives can only be read. Copy the files out with F5.";
 const READ_ONLY: &str = "Archives can only be read.";
 const NO_TRASH: &str = "There is no trash here. Delete for good instead.";
+const SAME_FILE: &str = "source and target are the same file";
+const INTO_ITSELF: &str = "cannot copy or move a directory into itself";
+const UNPROVEN: &str = "cannot tell whether this is also the new file, so it was kept";
 /// Deeper than any real tree; a lying server could otherwise go on for ever.
 const DEPTH: usize = 512;
 
