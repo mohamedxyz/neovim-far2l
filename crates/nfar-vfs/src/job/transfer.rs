@@ -1,16 +1,14 @@
 //! Copy and move.
 
 use super::{
-    CHANGED, COMPARED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY,
-    READ_ONLY_SOURCE, SAME_FILE, Side, SideKind, TOO_NEW, UNPROVEN, may_create, one_machine,
-    printable, still_folder,
+    CHANGED, Cancelled, Conflict, DEPTH, Flow, INTO_ITSELF, Job, READ_ONLY, READ_ONLY_SOURCE,
+    SAME_FILE, Side, SideKind, UNPROVEN, may_create, one_machine, printable, still_folder,
 };
 use crate::files::{Item, ItemKind, NewFile, is_plain_name, temp_beside};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The most read at once, so that cancelling and progress stay lively.
@@ -150,38 +148,6 @@ fn find(side: &Side, dir: &[u8], name: &[u8], depth: usize) -> io::Result<Option
         }
     }
     Ok(None)
-}
-
-/// Read `source` again and compare it with the copy at `target`.
-fn unchanged(
-    Ends { from, to, .. }: Ends,
-    source: &[u8],
-    target: &[u8],
-    item: &Item,
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let changed = || Err(io::Error::other(CHANGED));
-    if matches!(item.kind, ItemKind::Link { .. }) {
-        let same = from.files.read_link(source)? == to.files.read_link(target)?;
-        return if same { Ok(()) } else { changed() };
-    }
-    if item.size > COMPARED {
-        return Err(io::Error::other(TOO_NEW));
-    }
-    let (mut old, mut new) = (from.files.read(source)?, to.files.read(target)?);
-    let (mut a, mut b) = (vec![0; CHUNK], vec![0; CHUNK]);
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(io::Error::other("cancelled"));
-        }
-        let n = read_full(&mut *old, &mut a)?;
-        if read_full(&mut *new, &mut b)? != n || a[..n] != b[..n] {
-            return changed();
-        }
-        if n == 0 {
-            return Ok(());
-        }
-    }
 }
 
 /// Fill `buf`, stopping short only at the end.
@@ -675,20 +641,70 @@ impl Job {
         }
         // A size and a time to the second can stay as they were through a write.
         let fresh = item.modified.is_none_or(|t| t + Duration::from_secs(2) >= began);
-        let cancel = self.cancel.clone();
-        let folders = self.inside.clone();
-        let removed = self.attempt(from, source, || {
-            let now = from.files.stat(source)?;
-            if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
-                return Err(io::Error::other(CHANGED));
+        loop {
+            self.check()?;
+            match self.remove_source(ends, source, target, item, fresh) {
+                Ok(()) => return Ok(Some(true)),
+                Err(e) => {
+                    if !self.error_at(from.shown(source), e)? {
+                        return Ok(Some(false));
+                    }
+                }
             }
-            if fresh {
-                unchanged(ends, source, target, item, &cancel)?;
+        }
+    }
+
+    /// Delete a source that has been copied, if it is still what was copied.
+    /// `fresh` says that it may have changed without its size or time showing it.
+    fn remove_source(
+        &mut self,
+        ends: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+        fresh: bool,
+    ) -> io::Result<()> {
+        let from = ends.from;
+        let now = from.files.stat(source)?;
+        if (now.kind, now.size, now.modified) != (item.kind, item.size, item.modified) {
+            return Err(io::Error::other(CHANGED));
+        }
+        if fresh {
+            self.unchanged(ends, source, target, item)?;
+        }
+        all_folders(&self.inside)?;
+        from.files.remove(source, false)
+    }
+
+    /// Read `source` again and compare it with the copy at `target`, however
+    /// big: the file's own bar runs a second time.
+    fn unchanged(
+        &mut self,
+        Ends { from, to, .. }: Ends,
+        source: &[u8],
+        target: &[u8],
+        item: &Item,
+    ) -> io::Result<()> {
+        let changed = || Err(io::Error::other(CHANGED));
+        if matches!(item.kind, ItemKind::Link { .. }) {
+            let same = from.files.read_link(source)? == to.files.read_link(target)?;
+            return if same { Ok(()) } else { changed() };
+        }
+        let (mut old, mut new) = (from.files.read(source)?, to.files.read(target)?);
+        let (mut a, mut b) = (vec![0; CHUNK], vec![0; CHUNK]);
+        self.progress.file_done = 0;
+        loop {
+            self.check().map_err(|_| io::Error::other("cancelled"))?;
+            let n = read_full(&mut *old, &mut a)?;
+            if read_full(&mut *new, &mut b)? != n || a[..n] != b[..n] {
+                return changed();
             }
-            all_folders(&folders)?;
-            from.files.remove(source, false)
-        })?;
-        Ok(Some(removed.is_some()))
+            if n == 0 {
+                return Ok(());
+            }
+            self.progress.file_done += n as u64;
+            self.tick();
+        }
     }
 
     /// Whether a link at `at` saying `text` leads to `aim`, through however

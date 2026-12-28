@@ -915,19 +915,43 @@ fn a_source_written_to_during_a_move_is_kept_however_it_is_dated() {
 }
 
 #[test]
-fn a_big_file_that_was_just_written_is_not_read_twice_but_kept() {
-    let big = Node::File(vec![7; COMPARED as usize + 1], 0o644);
-    let world = World::new(&[("/big", big)]);
-    let report = world.run(moving("ssh://h/big", "ssh://o/"), &[], &[]);
-    assert_eq!(report.errors, [TOO_NEW]);
-    assert!(world.machine.has("/big") && world.other.has("/big"));
+fn a_big_file_that_was_just_written_is_read_again_and_moved() {
+    let big = Node::File(vec![7; (16 << 20) + 1], 0o644);
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    // Written within the second, or by a clock that is ahead.
+    for modified in [None, Some(ahead)] {
+        let world = World::new(&[("/big", big.clone())]);
+        world.machine.0.lock().unwrap().modified = modified;
+        let report = world.run(moving("ssh://h/big", "ssh://o/"), &[], &[]);
+        assert!(report.errors.is_empty(), "{modified:?}: {report:?}");
+        assert!(!world.machine.has("/big") && world.other.has("/big"));
+    }
+}
 
-    // An old date is taken at its word.
-    let old = SystemTime::now() - Duration::from_secs(60);
-    world.machine.0.lock().unwrap().modified = Some(old);
-    let report = world.run(moving("ssh://h/big", "ssh://o/again"), &[], &[]);
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert!(!world.machine.has("/big"));
+#[test]
+fn reading_a_source_again_shows_and_can_be_cancelled() {
+    let world = World::new(&[("/big", Node::File(vec![7; 200 << 10], 0o644))]);
+    world.machine.0.lock().unwrap().delay = Duration::from_millis(3);
+    let (rx, cancel) = world.start(moving("ssh://h/big", "ssh://o/"));
+    let mut shown = false;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(20)).expect("the job went quiet") {
+            // The file is counted once copied; what moves after that is the check.
+            JobEvent::Progress(_, p) if p.files_done == 1 && p.file_done < p.file_total => {
+                shown |= p.file_done > 0;
+                if shown {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            JobEvent::Error { message, .. } => panic!("{message}"),
+            JobEvent::Done { cancelled, .. } => {
+                assert!(shown && cancelled);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(world.machine.has("/big") && world.other.has("/big"));
 }
 
 fn swapping(world: &World, (op, after): (&'static str, u32), path: &str, target: &str) {
