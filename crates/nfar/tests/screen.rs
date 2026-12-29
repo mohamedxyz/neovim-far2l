@@ -501,6 +501,19 @@ fn other_files_go_to_the_desktop() {
     app.quit();
 }
 
+/// Ctrl with one of h, j, k and l, as terminals send it. Windows would take the
+/// plain byte of Ctrl+J for Ctrl+Enter; its terminals send whole key events:
+/// key, scan code, character, down or up, Ctrl, count.
+fn ctrl(key: char) -> String {
+    let n = "hjkl".find(key).unwrap();
+    let byte = key as usize - 0x60;
+    if !cfg!(windows) {
+        return char::from(byte as u8).to_string();
+    }
+    let (code, scan) = (key.to_ascii_uppercase() as usize, 35 + n);
+    [1, 0].map(|down| format!("\x1b[{code};{scan};{byte};{down};8;1_")).concat()
+}
+
 /// The file under the cursor is named in the panel's last line.
 #[test]
 fn ctrl_and_hjkl_move_like_the_arrows() {
@@ -514,11 +527,10 @@ fn ctrl_and_hjkl_move_like_the_arrows() {
         let line = text.lines().rfind(|l| l.starts_with('║')).unwrap_or_default();
         line.chars().take(39).collect::<String>()
     };
-    for (key, arrow) in [("\x0a", DOWN), ("\x0c", "\x1b[C"), ("\x0b", "\x1b[A"), ("\x08", "\x1b[D")]
-    {
+    for (key, arrow) in [('j', DOWN), ('l', "\x1b[C"), ('k', "\x1b[A"), ('h', "\x1b[D")] {
         // From one place, the letter and the arrow lead to one file.
         let mut ends = Vec::new();
-        for press in [key, arrow] {
+        for press in [&ctrl(key), arrow] {
             app.send("\x1b[H");
             app.send(&DOWN.repeat(25));
             std::thread::sleep(Duration::from_millis(300));
@@ -1860,7 +1872,6 @@ fn an_archive_file_goes_to_another_machine_whole() {
     app.quit();
 }
 
-/// As terminals send them: Ctrl+H is also what some call Backspace, and Ctrl+J a line break.
 #[test]
 fn ctrl_and_hjkl_reach_the_editor() {
     let mut app = App::start(&[]);
@@ -1868,10 +1879,8 @@ fn ctrl_and_hjkl_reach_the_editor() {
     app.send(F4);
     app.wait("alpha");
     app.send(":set splitright splitbelow\r:vsplit\r:wincmd h\r:split\r:wincmd k\r");
-    for (i, (key, window)) in
-        [("\x0a", 2), ("\x0b", 1), ("\x0c", 3), ("\x08", 1)].into_iter().enumerate()
-    {
-        app.send(key);
+    for (i, (key, window)) in [('j', 2), ('k', 1), ('l', 3), ('h', 1)].into_iter().enumerate() {
+        app.send(&ctrl(key));
         app.send(&format!(":echo 'in{i}-' .. winnr()\r"));
         app.wait(&format!("in{i}-{window}"));
     }
