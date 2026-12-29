@@ -28,12 +28,18 @@ It puts `nfar` in `~/.local/bin`. Windows builds, and all the others, are on the
 [releases page](https://github.com/mohamedxyz/neovim-far2l/releases). Files for
 Homebrew, Scoop and the AUR come with each release, in `package-managers.tar.gz`.
 
-Or build it, with Rust 1.91 or newer:
+Or build it yourself. The same command works on Linux, macOS and Windows, with
+[Rust](https://rustup.rs) 1.91 or newer:
 
 ```sh
-cargo install --path crates/nfar
+cargo install --locked --git https://github.com/mohamedxyz/neovim-far2l nfar
 nfar [LEFT_DIR [RIGHT_DIR]]
 ```
+
+Rust needs the system's linker: `build-essential` or `gcc` on Linux,
+`xcode-select --install` on macOS, and Visual Studio's C++ build tools on Windows,
+which the Rust installer offers to add. In a copy of this repository, use
+`cargo install --locked --path crates/nfar`.
 
 ## Stay where you were
 
