@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How long to wait while nothing is being saved. Whoever has the lock may hang.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How long to wait in all, while others are saving one after the other.
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(5);
 /// Windows refuses to replace a file that a scanner or a reader holds open.
 const RENAME_TRIES: u32 = 20;
@@ -57,7 +60,7 @@ pub fn save(
     create_folder(folder).with_context(|| format!("cannot create {}", folder.display()))?;
     let mut lock_name = OsString::from(name);
     lock_name.push(".lock");
-    let _lock = lock(&folder.join(lock_name));
+    let _lock = lock(&folder.join(lock_name), &file);
 
     let found = read(&file).with_context(|| format!("cannot read {}", file.display()))?;
     let data = match found {
@@ -103,19 +106,30 @@ pub fn create_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// Held until dropped. `None` where it can't be had: saving without it beats
-/// hanging or losing what we have.
-fn lock(path: &Path) -> Option<File> {
+/// hanging or losing what we have. As long as `saved` keeps changing, the lock is
+/// passed on, and going without it would undo what somebody else saves.
+fn lock(path: &Path, saved: &Path) -> Option<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path).ok()?;
+    // Each save puts another file there, and a time alone can be too coarse.
+    let version = || fs::metadata(saved).ok().map(|m| (m.modified().ok(), m.len()));
     let start = Instant::now();
+    let (mut quiet, mut last) = (start, version());
     loop {
         match file.try_lock() {
             Ok(()) => return Some(file),
-            Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+            Err(TryLockError::WouldBlock)
+                if quiet.elapsed() < LOCK_WAIT && start.elapsed() < QUEUE_WAIT =>
+            {
                 thread::sleep(LOCK_POLL);
+                let now = version();
+                // While it is being replaced there may be none to see.
+                if now.is_some() && now != last {
+                    (quiet, last) = (Instant::now(), now);
+                }
             }
             Err(_) => return None,
         }

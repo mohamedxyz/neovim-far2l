@@ -335,6 +335,8 @@ fn scrolled_screen_matches_a_full_redraw() {
     e.see("line 1 ");
     // Where there is no usable clipboard, yanking would report it on screen.
     e.typed(":set clipboard=\n");
+    let parsing = "luaeval('tostring((vim.treesitter.highlighter.active\
+                   [vim.api.nvim_get_current_buf()] or {}).parsing or false)')";
     let mut seed = 12345u32;
     for round in 0..6 {
         for _ in 0..80 {
@@ -354,7 +356,10 @@ fn scrolled_screen_matches_a_full_redraw() {
                 _ => e.typed("yyP"),
             }
         }
-        e.typed("\x1b");
+        // Newer versions of Neovim parse in the background, and colour the text
+        // once that is done. This one is no real Lua, which takes a while.
+        // (This types an Esc first. Two of them would close the editor.)
+        e.expect(&s, parsing, "false");
         e.sync(round * 2);
         let incremental = e.settled();
         e.typed(":mode\n");

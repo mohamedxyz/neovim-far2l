@@ -2,6 +2,7 @@ use super::*;
 use crate::data::MAX_RANK_SUM;
 use std::fs;
 use std::thread;
+use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 const HOUR: u64 = 60 * 60;
@@ -442,4 +443,28 @@ fn a_file_that_cannot_be_read_is_not_overwritten() {
     state.add_command("x");
     assert!(state.save().is_err());
     assert!(home.file().is_dir());
+}
+
+#[test]
+fn a_long_queue_is_waited_for() {
+    let home = Home::new();
+    let file = home.file();
+    home.write(r#"{"commands": ["first"]}"#);
+    let held = fs::File::create(file.with_file_name("state.json.lock")).unwrap();
+    held.lock().unwrap();
+    thread::scope(|scope| {
+        let ours = scope.spawn(|| {
+            let mut state = State::load(&file);
+            state.add_command("ours");
+            state.save().unwrap();
+        });
+        // Longer than anyone waits for a lock that is not passed on.
+        for n in 0..6 {
+            thread::sleep(Duration::from_millis(500));
+            home.write(&format!(r#"{{"commands": ["{}"]}}"#, "x".repeat(n + 1)));
+        }
+        assert!(!ours.is_finished(), "saved while someone else was at it");
+        drop(held);
+    });
+    assert_eq!(home.load().commands(), ["xxxxxx", "ours"]);
 }
