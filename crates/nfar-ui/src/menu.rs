@@ -83,7 +83,7 @@ fn fixed_items(menu: usize) -> Vec<Fixed> {
             Some((s::ITEM_ROOT, "", C::GoRoot)),
         ],
         3 => vec![
-            Some((s::ITEM_HIDDEN, "Ctrl-H", C::ToggleHidden)),
+            Some((s::ITEM_HIDDEN, "Alt-H", C::ToggleHidden)),
             None,
             Some((s::ITEM_HELP, "F1", C::Help)),
             Some((s::ITEM_QUIT, "F10", C::Quit)),

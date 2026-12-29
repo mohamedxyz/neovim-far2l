@@ -413,6 +413,13 @@ pub fn launch_line(name: &OsStr) -> Option<String> {
     sys::launch_line(name)
 }
 
+/// The same for a script that `program` runs.
+pub fn script_line(program: &str, name: &OsStr) -> Option<String> {
+    let line = launch_line(name)?;
+    // PowerShell's `&` runs what comes next; here that is the program.
+    Some(format!("{program} {}", line.strip_prefix("& ").unwrap_or(&line)))
+}
+
 /// Quote one argument for the shell: POSIX, or PowerShell on Windows.
 pub fn quote(arg: &OsStr) -> OsString {
     sys::quote(arg)
@@ -425,6 +432,13 @@ mod pwsh;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_are_given_to_their_program() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let line = script_line("python3", OsStr::new("a b.py")).unwrap();
+        assert_eq!(line, format!("python3 '.{sep}a b.py'"));
+    }
 
     #[test]
     fn paste_cannot_leave_brackets() {

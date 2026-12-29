@@ -89,7 +89,7 @@ const DEFAULTS: [(&str, &str); 49] = [
     ("shift-f2", "shell_output"),
     ("ctrl-b", "jobs"),
     ("ctrl-r", "reread"),
-    ("ctrl-h", "toggle_hidden"),
+    ("alt-h", "toggle_hidden"),
     ("ctrl-1", "view_brief"),
     ("ctrl-2", "view_medium"),
     ("ctrl-3", "view_full"),

@@ -9,9 +9,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 7] = [
     ("init.lua", include_str!("../runtime/init.lua")),
     ("lua/nfar/init.lua", include_str!("../../../lua/nfar/init.lua")),
+    ("lua/nfar/complete.lua", include_str!("../../../lua/nfar/complete.lua")),
+    ("lua/nfar/windows.lua", include_str!("../../../lua/nfar/windows.lua")),
     ("lua/nfar/keys.lua", include_str!("../../../lua/nfar/keys.lua")),
     ("compare.lua", include_str!("../runtime/compare.lua")),
     ("colors/far.lua", include_str!("../../../colors/far.lua")),

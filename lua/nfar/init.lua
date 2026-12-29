@@ -6,12 +6,20 @@ M.options = {
   program = 'nfar', -- the app, for :Nfar
   keys = false, -- F2 save, F7 search, F10 quit
   colors = false, -- the `far` colour scheme
+  windows = false, -- Ctrl+H, J, K and L go to another window
+  complete = false, -- suggest words while typing
 }
 
 function M.setup(options)
   M.options = vim.tbl_extend('force', M.options, options or {})
   if M.options.keys then
     require('nfar.keys').map()
+  end
+  if M.options.windows then
+    require('nfar.windows').map()
+  end
+  if M.options.complete then
+    require('nfar.complete').start()
   end
   if M.options.colors then
     vim.cmd.colorscheme('far')

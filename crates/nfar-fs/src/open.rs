@@ -2,45 +2,61 @@
 
 use crate::sys;
 use nfar_core::FileEntry;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// How much of a file is looked at to tell text from binary.
-const SAMPLE: u64 = 8192;
+/// How much of a file is looked at to tell a program.
+const SAMPLE: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpensAs {
     /// Something the system can run.
     Program,
-    /// Text, or nothing we can tell.
-    Text,
-    /// Pictures, documents, archives: for the desktop's own applications.
-    Binary,
+    /// Something to run with this program.
+    Script(&'static str),
+    /// All the rest is for the desktop's own applications.
+    Document,
 }
 
-/// Decide by content. The execute bit alone proves nothing: on drives without
-/// Unix permissions every file has it.
+/// The execute bit alone proves nothing: on drives without Unix permissions
+/// every file has it.
 pub fn opens_as(path: &Path, entry: &FileEntry) -> OpensAs {
     // Opening a pipe would hang.
     if !path.metadata().is_ok_and(|m| m.is_file()) {
-        return OpensAs::Text;
+        return OpensAs::Document;
     }
     let mut head = Vec::new();
     let read = File::open(path).and_then(|f| f.take(SAMPLE).read_to_end(&mut head));
     if entry.is_executable() && (read.is_err() || sys::is_program(&entry.name, &head)) {
         OpensAs::Program
-    } else if is_binary(&head) {
-        OpensAs::Binary
     } else {
-        OpensAs::Text
+        interpreter(&entry.name, &head).map_or(OpensAs::Document, OpensAs::Script)
     }
 }
 
-fn is_binary(head: &[u8]) -> bool {
-    let utf16 = head.starts_with(&[0xff, 0xfe]) || head.starts_with(&[0xfe, 0xff]);
-    head.starts_with(b"%PDF-") || (head.contains(&0) && !utf16)
+/// What runs a script that the system would not run by itself.
+fn interpreter(name: &OsStr, head: &[u8]) -> Option<&'static str> {
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "sh" => {
+            let first = head.split(|&b| b == b'\n').next().unwrap_or_default();
+            let bash = first.starts_with(b"#!") && first.windows(4).any(|w| w == b"bash");
+            if bash { "bash" } else { "sh" }
+        }
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "fish" => "fish",
+        "py" if cfg!(windows) => "python",
+        "py" => "python3",
+        "js" | "mjs" | "cjs" => "node",
+        "rb" => "ruby",
+        "pl" => "perl",
+        "lua" => "lua",
+        _ => return None,
+    })
 }
 
 /// Open `path` with `opener`, or else with whatever the desktop has set for it.
@@ -66,12 +82,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_or_text() {
-        for text in [&b""[..], b"plain", b"\xe9t\xe9", b"\xff\xfea\0b\0", b"\xfe\xff\0a"] {
-            assert!(!is_binary(text), "{text:?}");
-        }
-        for binary in [&b"\x89PNG\r\n\x1a\n\0\0"[..], b"%PDF-1.7\n", b"PK\x03\x04\x14\0"] {
-            assert!(is_binary(binary), "{binary:?}");
+    fn scripts_have_their_program() {
+        let run = |name: &str, head: &str| interpreter(OsStr::new(name), head.as_bytes());
+        assert_eq!(run("a.sh", "echo"), Some("sh"));
+        assert_eq!(run("a.SH", "#!/usr/bin/env bash\n"), Some("bash"));
+        assert_eq!(run("a.sh", "#!/bin/sh\nbash x\n"), Some("sh"));
+        assert_eq!(run("a.b.js", ""), Some("node"));
+        for document in ["notes.txt", "sh", ".sh", "main.rs", "pic.png"] {
+            assert_eq!(run(document, "#!/bin/bash\n"), None, "{document}");
         }
     }
 }

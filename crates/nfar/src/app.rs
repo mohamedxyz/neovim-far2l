@@ -673,6 +673,11 @@ impl App {
             KeyCode::Char('+') if empty => self.command(Command::SelectGroup, None),
             KeyCode::Char('-') if empty && plain => self.command(Command::UnselectGroup, None),
             KeyCode::Char('*') if empty => self.command(Command::InvertSelection, None),
+            // The arrows, for hands that stay on the letters.
+            KeyCode::Char('h') if ctrl => step(-(rows.max(1) as isize)),
+            KeyCode::Char('j') if ctrl => step(1),
+            KeyCode::Char('k') if ctrl => step(-1),
+            KeyCode::Char('l') if ctrl => step(rows.max(1) as isize),
             KeyCode::PageUp if ctrl => self.go_parent(),
             KeyCode::PageDown if ctrl => self.enter(),
             KeyCode::Enter if plain && empty => self.enter(),
@@ -1510,18 +1515,21 @@ impl App {
             self.go_parent();
         } else if entry.is_dir {
             self.go(self.active, path);
-        } else if self.config.choose.is_some() || self.is_elsewhere(self.active) {
+        } else if self.config.choose.is_some() {
             self.open_current(false);
+        } else if self.is_elsewhere(self.active) {
+            self.fetch(path, elsewhere::Want::OpenWithSystem);
         } else if nfar_vfs::is_archive(&entry.name) {
             self.go(self.active, path);
         } else {
-            match nfar_fs::opens_as(&path, &entry) {
-                OpensAs::Program => match nfar_term::launch_line(&entry.name) {
-                    Some(line) => self.run_line(&line),
-                    None => self.error("Cannot run", "This file name cannot be typed."),
-                },
-                OpensAs::Binary => self.open_with_system(path),
-                OpensAs::Text => self.open_current(false),
+            let line = match nfar_fs::opens_as(&path, &entry) {
+                OpensAs::Program => nfar_term::launch_line(&entry.name),
+                OpensAs::Script(program) => nfar_term::script_line(program, &entry.name),
+                OpensAs::Document => return self.open_with_system(path),
+            };
+            match line {
+                Some(line) => self.run_line(&line),
+                None => self.error("Cannot run", "This file name cannot be typed."),
             }
         }
     }
@@ -1832,18 +1840,18 @@ F3 view, F4 edit, Shift+F4 edit a new file
 F5 copy, F6 rename or move, F7 make a folder
 F8 to the trash, Shift+F8 delete for good
 Alt+F1 Alt+F2 change drive, left and right
-Tab other panel, Ins select, + - * select by mask
+Arrows or Ctrl+H J K L move, Tab panel, Ins select
++ - * select by mask, Alt+H hidden, Ctrl+1..3 view
 Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
 Alt+G changed files, Alt+D compare with the last commit
 F12 back to the editor, Shift+F6 edit names as text
-Enter opens archives, Alt+S connects by SSH
+Enter runs or opens a file, Alt+S connects by SSH
 Ctrl+Q quick view, Ctrl+Z take back a move or rename
 Alt+F12 or Ctrl+G folders, Ctrl+D bookmark
 Ctrl+PgUp parent folder, Ctrl+\\ root, Ctrl+` home
 Ctrl+O shell, Ctrl+U swap panels, Ctrl+R reread
-Shift+F2 shell output, Shift+PgUp scrolls it
+Shift+F2 shell output, Ctrl+F3..F7 sort
 Ctrl+B file job in the background, Shift+Enter open
-Ctrl+H hidden files, Ctrl+1..3 view, Ctrl+F3..F7 sort
 Ctrl+E Ctrl+X command history, Ctrl+Enter insert name
 In the editor: F2 save, F7 search, F10 quit";
 

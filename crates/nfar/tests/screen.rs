@@ -430,54 +430,105 @@ fn settings(text: &'static str) -> impl FnOnce(&Path) {
     }
 }
 
+/// An opener that writes down what it was given, and fails.
+#[cfg(unix)]
+fn noting_opener(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let opener = root.join("opener");
+    fs::write(&opener, "#!/bin/sh\necho \"$1\" >\"$HOME/opened\"\nexit 3\n").unwrap();
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
+    settings("")(root);
+    let config = format!("opener = '{}'\n", opener.display());
+    fs::write(root.join("home/.config/nfar/config.toml"), config).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
-fn enter_runs_programs_only() {
+fn enter_runs_programs_and_scripts() {
     use std::os::unix::fs::PermissionsExt;
     let mut app = App::start_with(&[], |root| {
-        for (name, text) in [("a.txt", "touch ran_a\n"), ("b.txt", "#!/bin/sh\ntouch ran_b\n")] {
+        let scripts = [
+            // May be run, but is no program: for the desktop.
+            ("a.txt", "touch ran_a\n", 0o777),
+            ("b.txt", "#!/bin/sh\ntouch ran_b\n", 0o777),
+            // A script that nobody marked as a program.
+            ("c d.sh", "touch ran_c\n", 0o644),
+        ];
+        for (name, text, mode) in scripts {
             let path = root.join("left").join(name);
             fs::write(&path, text).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         }
+        noting_opener(root);
     });
     app.send(DOWN);
     app.send("\r");
-    app.wait("touch ran_a");
-    app.wait("Save");
-    app.send(F10);
-    app.wait("5Copy");
-    app.send(DOWN);
+    app.wait("Cannot open");
     app.send("\r");
-    let ran = app.path("left/ran_b");
-    app.until("the script", || ran.exists());
-    app.wait("ran_b");
+    app.wait_gone("Cannot open");
+    assert!(app.path("home/opened").exists());
+    for ran in ["ran_b", "ran_c"] {
+        app.send(DOWN);
+        app.send("\r");
+        app.until(ran, || app.path("left").join(ran).exists());
+        app.wait(ran);
+        app.wait("5Copy");
+    }
     assert!(!app.path("left/ran_a").exists());
     app.quit();
 }
 
 #[cfg(unix)]
 #[test]
-fn binary_files_go_to_the_desktop() {
-    use std::os::unix::fs::PermissionsExt;
+fn other_files_go_to_the_desktop() {
     let mut app = App::start_with(&[], |root| {
         fs::write(root.join("left/0 pic.png"), b"\x89PNG\r\n\x1a\n\0\0").unwrap();
-        let opener = root.join("opener");
-        fs::write(&opener, "#!/bin/sh\necho \"$1\" >\"$HOME/opened\"\nexit 3\n").unwrap();
-        fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).unwrap();
-        settings("")(root);
-        let config = format!("opener = '{}'\n", opener.display());
-        fs::write(root.join("home/.config/nfar/config.toml"), config).unwrap();
+        fs::write(root.join("left/1.txt"), "words\n").unwrap();
+        noting_opener(root);
     });
-    app.send(DOWN);
-    app.send("\r");
-    let (opened, picture) = (app.path("home/opened"), app.path("left/0 pic.png"));
-    app.until("the opener", || {
-        fs::read_to_string(&opened).is_ok_and(|t| t == format!("{}\n", picture.display()))
+    let opened = app.path("home/opened");
+    for name in ["0 pic.png", "1.txt"] {
+        let path = app.path("left").join(name);
+        app.send(DOWN);
+        app.send("\r");
+        app.until("the opener", || {
+            fs::read_to_string(&opened).is_ok_and(|t| t == format!("{}\n", path.display()))
+        });
+        app.wait("Cannot open");
+        app.send("\r");
+        app.wait_gone("Cannot open");
+    }
+    app.quit();
+}
+
+/// The file under the cursor is named in the panel's last line.
+#[test]
+fn ctrl_and_hjkl_move_like_the_arrows() {
+    let mut app = App::start_with(&[], |root| {
+        for i in 10..60 {
+            fs::write(root.join(format!("left/n{i}")), "").unwrap();
+        }
     });
-    app.wait("Cannot open");
-    app.send("\r");
-    app.wait_gone("Cannot open");
+    let at = |app: &App| {
+        let text = app.text();
+        let line = text.lines().rfind(|l| l.starts_with('║')).unwrap_or_default();
+        line.chars().take(39).collect::<String>()
+    };
+    for (key, arrow) in [("\x0a", DOWN), ("\x0c", "\x1b[C"), ("\x0b", "\x1b[A"), ("\x08", "\x1b[D")]
+    {
+        // From one place, the letter and the arrow lead to one file.
+        let mut ends = Vec::new();
+        for press in [key, arrow] {
+            app.send("\x1b[H");
+            app.send(&DOWN.repeat(25));
+            std::thread::sleep(Duration::from_millis(300));
+            let before = at(&app);
+            app.send(press);
+            app.until("a move", || at(&app) != before);
+            ends.push(at(&app));
+        }
+        assert_eq!(ends[0], ends[1], "{key:?}");
+    }
     app.quit();
 }
 
@@ -1806,5 +1857,25 @@ fn an_archive_file_goes_to_another_machine_whole() {
     let copy = far.join("z.zip");
     app.until("the copy", || fs::read(&copy).is_ok_and(|t| t == ZIP));
     app.wait_job();
+    app.quit();
+}
+
+/// As terminals send them: Ctrl+H is also what some call Backspace, and Ctrl+J a line break.
+#[test]
+fn ctrl_and_hjkl_reach_the_editor() {
+    let mut app = App::start(&[]);
+    app.send(DOWN);
+    app.send(F4);
+    app.wait("alpha");
+    app.send(":set splitright splitbelow\r:vsplit\r:wincmd h\r:split\r:wincmd k\r");
+    for (i, (key, window)) in
+        [("\x0a", 2), ("\x0b", 1), ("\x0c", 3), ("\x08", 1)].into_iter().enumerate()
+    {
+        app.send(key);
+        app.send(&format!(":echo 'in{i}-' .. winnr()\r"));
+        app.wait(&format!("in{i}-{window}"));
+    }
+    app.send(F10);
+    app.wait("5Copy");
     app.quit();
 }

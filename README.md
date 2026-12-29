@@ -63,6 +63,12 @@ Invoke-Expression (nfar --init powershell | Out-String)   # $PROFILE
 The bundled config is still modal Neovim: `i` to type, `Esc` to stop. `F2` saves,
 `F7` searches, `F10` quits. Add `--far-keys` to get those keys with your own config.
 
+`Ctrl+H` `Ctrl+J` `Ctrl+K` `Ctrl+L` go to the window on that side; `:vs` and `:sp` split
+one. Words from the open files are suggested as you type: `Tab` and `Shift+Tab` choose
+and `Enter` takes it; anything else goes on typing. There is no language server in it. If you have one in
+your own config, use that: `--nvim-config user`, or `config = "user"` in the
+[settings](#settings) to keep it.
+
 ## As a Neovim plugin
 
 The Neovim part is an ordinary plugin, so it also works the other way round: nfar
@@ -72,7 +78,7 @@ file, or all selected files with `F4`, in the window you came from. With lazy.nv
 ```lua
 {
   'mohamedxyz/neovim-far2l',
-  opts = {},           -- keys = true, colors = true for Far's F-keys and colours
+  opts = {},           -- keys, colors, windows, complete = true for the bundled extras
   main = 'nfar',
 }
 ```
@@ -84,7 +90,7 @@ Other programs can use the same picker with `nfar --choose FILE`.
 
 | Files | |
 |---|---|
-| `Enter` | Open a folder or archive, run a program, edit a text file, open the rest in its usual app |
+| `Enter` | Open a folder or archive, run a program or script, open the rest in its usual app. `F4` edits |
 | `F3` `F4` `Shift+F4` | View, edit, edit a new file |
 | `F12` | From the editor to the panels and back. The files stay open |
 | `F5` `F6` `F7` | Copy, rename or move, make a folder |
@@ -93,10 +99,11 @@ Other programs can use the same picker with `nfar --choose FILE`.
 | `Ctrl+Z` | Take back the last move or rename |
 | `Ctrl+Q` | Quick view: the file under the cursor in the other panel |
 | `Ctrl+B` | Bring back a copy, move or delete running in the background |
-| `Shift+Enter` | Open anything in its usual app |
+| `Shift+Enter` | Open anything in its usual app, scripts too |
 
 | Getting around | |
 |---|---|
+| Arrows, or `Ctrl+H` `Ctrl+J` `Ctrl+K` `Ctrl+L` | Move left, down, up, right. In lists too, up and down |
 | `Ctrl+P` | Find a file by a few letters of its path. Skips what `.gitignore` names |
 | `Alt+F7` or `Ctrl+F` | Search in files. `Enter` opens the line, `:cnext` goes on to the next |
 | `Alt+F12` or `Ctrl+G` | Bookmarks and the folders you use most |
@@ -117,7 +124,7 @@ Other programs can use the same picker with `nfar --choose FILE`.
 | `Ctrl+O` | Panels off: a full shell. `Shift+PgUp` or the wheel scrolls it |
 | `Shift+F2` | The shell's output in Neovim, to search and copy |
 | `Ctrl+E` `Ctrl+X` | Command history |
-| `Ctrl+U` `Ctrl+R` `Ctrl+H` | Swap panels, reread, hidden files |
+| `Ctrl+U` `Ctrl+R` `Alt+H` | Swap panels, reread, hidden files |
 | `Ctrl+1` `Ctrl+2` `Ctrl+3` | Brief, medium, full view |
 | `Ctrl+F3` … `Ctrl+F7` | Sort by name, extension, date, size, not at all |
 

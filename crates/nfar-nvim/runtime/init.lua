@@ -7,7 +7,7 @@ o.termguicolors = true
 o.background = 'dark'
 vim.cmd('filetype plugin indent on')
 vim.cmd('syntax enable')
-require('nfar').setup({ keys = true, colors = true })
+require('nfar').setup({ keys = true, colors = true, windows = true, complete = true })
 
 -- One Far-like status line, at the top.
 o.laststatus = 0

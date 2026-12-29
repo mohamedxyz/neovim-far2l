@@ -219,7 +219,7 @@ fn edit_save_and_quit() {
     assert!(e.0.grid().row_text(0).contains("a.txt *"));
     e.key(KeyCode::F(2));
     content(&file, "two <\none\n");
-    assert!(!e.0.is_modified());
+    wait("word of the save", || (!e.0.is_modified()).then_some(()));
     e.key(KeyCode::F(10));
     assert_eq!(e.exit(), Status::Exited);
     assert!(!e.0.is_modified());
@@ -361,7 +361,12 @@ fn scrolled_screen_matches_a_full_redraw() {
         e.sync(round * 2 + 1);
         let full = e.settled();
         assert_eq!(text(&incremental), text(&full), "round {round}");
-        assert!(incremental == full, "colours differ in round {round}");
+        for y in 0..full.height {
+            for x in 0..full.width {
+                let (was, is) = (incremental.get(x, y), full.get(x, y));
+                assert_eq!(was, is, "round {round}, column {x}:\n{}", full.row_text(y));
+            }
+        }
     }
 }
 
@@ -966,4 +971,100 @@ fn time_to_a_frame() {
     e.0.open(&b, StartAt::Top);
     e.see("second file");
     println!("open in a running editor: {:?}", start.elapsed());
+}
+
+/// The list is below the line being typed, with a word at the end of a row.
+fn suggested(e: &Editor, word: &str) {
+    wait(&format!("{word} in the list"), || {
+        let grid = e.0.grid();
+        (grid.cursor?.1 + 1..grid.height)
+            .any(|y| grid.row_text(y).trim().ends_with(word))
+            .then_some(())
+    });
+}
+
+#[test]
+fn words_are_suggested_while_typing() {
+    let s = Sandbox::new();
+    let file = s.file("a.txt", "elephant elegant\n");
+    let mut e = s.open(file.clone());
+    e.see("elephant");
+    // From the first letter on, and nothing is put in unasked.
+    e.typed("oe");
+    suggested(&e, "elegant");
+    e.typed("le");
+    suggested(&e, "elegant");
+    e.typed("\nele");
+    e.see("Line 3/3  Col 4");
+    suggested(&e, "elegant");
+    e.key(KeyCode::Tab);
+    e.see("Col 9");
+    e.typed("s ");
+    // Without a list, Tab is a Tab.
+    e.key(KeyCode::Tab);
+    e.typed("|\x1b");
+    e.key(KeyCode::F(2));
+    content(&file, "elephant elegant\nele\nelephants   |\n");
+}
+
+/// Typing faster than the list appears loses nothing.
+#[test]
+fn suggestions_do_not_get_in_the_way() {
+    let s = Sandbox::new();
+    let file = s.file("a.txt", "wonder\n");
+    let mut e = s.open(file.clone());
+    e.see("wonder");
+    let fast = "wonderful wondering wonder wont ".repeat(20);
+    e.typed(&format!("ggdGi{fast}\nwon\n\x1b"));
+    e.key(KeyCode::F(2));
+    content(&file, &format!("{fast}\nwon\n\n"));
+    // Saved in the middle of a word, it stays saved.
+    e.typed("Gowonde");
+    e.key(KeyCode::F(2));
+    content(&file, &format!("{fast}\nwon\n\nwonde\n"));
+    e.settled();
+    assert!(!e.0.is_modified());
+}
+
+#[test]
+fn a_repeated_edit_is_the_same_with_suggestions() {
+    let s = Sandbox::new();
+    let file = s.file("a.txt", "wonder\n1\n2\n");
+    let mut e = s.open(file.clone());
+    e.see("wonder");
+    e.typed("jA won");
+    suggested(&e, "wonder");
+    e.key(KeyCode::Tab);
+    e.see("1 wonder");
+    // Takes the choice, and starts no line.
+    e.key(KeyCode::Enter);
+    e.typed("\x1bj.");
+    e.key(KeyCode::F(2));
+    content(&file, "wonder\n1 wonder\n2 wonder\n");
+}
+
+#[test]
+fn ctrl_and_hjkl_change_windows() {
+    let s = Sandbox::new();
+    let mut e = s.open(s.file("a.txt", "one\n"));
+    e.see("one");
+    // Two on the left, one on the right; the first is top left.
+    e.typed(":set splitright splitbelow\n:vsplit\n:wincmd h\n:split\n:wincmd k\n");
+    for (i, (key, window)) in
+        [('j', 2), ('k', 1), ('l', 3), ('h', 1), ('h', 1)].into_iter().enumerate()
+    {
+        e.press(KeyCode::Char(key), Mods::CONTROL);
+        e.typed(&format!(":echo 'in{i}-' .. winnr()\n"));
+        e.see(&format!("in{i}-{window}"));
+    }
+}
+
+#[test]
+fn a_users_own_config_gets_neither() {
+    let s = Sandbox::new();
+    s.user_config("init.lua", "");
+    let mut e = s.spawn(s.options(NvimConfig::User, Some(s.file("a.txt", "one\n"))));
+    e.see("one");
+    e.typed(":echo 'own' .. len(maparg('<C-h>', 'n')) .. exists('#nfar_complete')\n");
+    e.see("own00");
 }
