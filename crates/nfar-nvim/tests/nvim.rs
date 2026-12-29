@@ -568,10 +568,21 @@ impl Editor {
         let path = sandbox.root().join("value");
         let _ = fs::remove_file(&path);
         self.typed(&format!("\x1b:call writefile([{expression}], '{}')\n", path.display()));
-        wait("the value", || {
-            let value = fs::read_to_string(&path).ok()?;
-            value.ends_with('\n').then(|| value.trim_end_matches(['\r', '\n']).to_owned())
-        })
+        let start = Instant::now();
+        loop {
+            if let Ok(value) = fs::read_to_string(&path)
+                && value.ends_with('\n')
+            {
+                return value.trim_end_matches(['\r', '\n']).to_owned();
+            }
+            assert!(
+                start.elapsed() < DEADLINE,
+                "no value of {expression} ({:?}):\n{}",
+                self.0.status(),
+                text(&self.0.grid())
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Ask until `expression` has the value `want`: requests and typed keys are
