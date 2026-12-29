@@ -4,7 +4,10 @@ mod common;
 
 use common::*;
 use nfar_core::{KeyCode as K, KeyModifiers as M, PickItem};
-use nfar_ui::{Field, Form, FormResult as F, PickResult as P, Picker};
+use nfar_ui::{
+    Field, Form, FormResult as F, LineLook, PickResult as P, Picker, ReviewLine, ReviewRow,
+    ReviewScreen, ReviewSpot,
+};
 use ratatui::crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::{buffer::Buffer, layout::Rect};
 
@@ -413,4 +416,47 @@ fn low_form_scrolls_to_the_focus() {
     let words = find(&buf, "Whole words").unwrap();
     f.mouse(area, click(words));
     assert!(!values(&f).3);
+}
+
+#[test]
+fn review_scrolls_and_finds_what_is_clicked() {
+    let line = |n: u32| ReviewLine {
+        look: if n.is_multiple_of(40) { LineLook::Hunk } else { LineLook::Same },
+        number: Some(n),
+        text: format!("text {n}"),
+    };
+    let row = |n| ReviewRow { name: format!("file{n}"), ..Default::default() };
+    let mut screen = ReviewScreen {
+        rows: (0..100).map(row).collect(),
+        lines: (0..100).map(line).collect(),
+        ..Default::default()
+    };
+    let draw = |screen: &mut ReviewScreen| {
+        let mut buf = Buffer::empty(AREA);
+        screen.draw(AREA, &mut buf, "");
+        buf
+    };
+    screen.step(isize::MAX);
+    let buf = draw(&mut screen);
+    let at = find(&buf, "file99").unwrap();
+    assert_eq!(screen.hit(AREA, at.0, at.1), Some(ReviewSpot::File(99)));
+    let at = find(&buf, "text 5").unwrap();
+    assert_eq!(screen.hit(AREA, at.0, at.1), Some(ReviewSpot::Line(5)));
+    assert_eq!(screen.hit(AREA, 0, 0), Some(ReviewSpot::Empty { list: true }));
+    assert_eq!(screen.hit(AREA, 5, 23), None);
+
+    screen.reading = true;
+    assert!(screen.step_hunk(true) && screen.step_hunk(true));
+    assert!(!screen.step_hunk(true));
+    assert_eq!((screen.row, screen.line), (99, 80));
+    let buf = draw(&mut screen);
+    // Here, the lines have the screen to themselves.
+    assert!(find(&buf, "file").is_none() && find(&buf, "text 80").is_some());
+    assert!(screen.step_hunk(false) && screen.step_hunk(false));
+    assert_eq!(screen.line, 0);
+    // Nothing there is nothing to stumble over.
+    for area in [Rect::new(0, 0, 0, 0), Rect::new(0, 0, 3, 3), Rect::new(0, 0, 9, 4)] {
+        ReviewScreen::default().draw(area, &mut Buffer::empty(area), "18:24");
+        screen.draw(area, &mut Buffer::empty(area), "18:24");
+    }
 }

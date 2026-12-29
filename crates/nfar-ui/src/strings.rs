@@ -29,6 +29,8 @@ pub const KEYS_CTRL: [&str; 12] =
 pub const KEYS_ALT: [&str; 12] = [""; 12];
 pub const KEYS_EDIT: [&str; 12] = ["", "Save", "", "", "", "", "Search", "", "", "Quit", "", ""];
 pub const KEYS_VIEW: [&str; 12] = ["", "", "Quit", "", "", "", "Search", "", "", "Quit", "", ""];
+pub const KEYS_REVIEW: [&str; 12] =
+    ["Help", "Stage", "View", "Edit", "Notes", "Since", "Trees", "Reject", "", "Close", "", ""];
 
 // Top menu.
 pub const MENU_LEFT: &str = "&Left";
@@ -69,7 +71,7 @@ pub const ITEM_FIND_FILE: &str = "&Find a file";
 pub const ITEM_SEARCH_TEXT: &str = "Search &in files";
 pub const ITEM_FOLDERS: &str = "Fo&lders";
 pub const ITEM_BOOKMARK: &str = "&Bookmark this folder";
-pub const ITEM_CHANGES: &str = "Chan&ged files";
+pub const ITEM_CHANGES: &str = "Review chan&ges";
 pub const ITEM_DIFF: &str = "C&ompare with last commit";
 pub const ITEM_BULK_RENAME: &str = "Edit names as &text";
 pub const ITEM_EDITOR: &str = "Back to the &editor";

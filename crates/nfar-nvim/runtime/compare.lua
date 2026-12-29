@@ -3,6 +3,8 @@
 local api = vim.api
 local path = vim.env.NFAR_COMPARE
 vim.env.NFAR_COMPARE = nil
+local asked = tonumber(vim.env.NFAR_COMPARE_LINE)
+vim.env.NFAR_COMPARE_LINE = nil
 
 local file_win = api.nvim_get_current_win()
 local file = api.nvim_get_current_buf()
@@ -22,10 +24,10 @@ vim.cmd('diffthis')
 api.nvim_set_current_win(file_win)
 vim.cmd('diffthis')
 
--- At the first difference, which may well be the first line.
+-- At the line asked for, or the first difference, which may well be the first line.
 vim.cmd('diffupdate')
-api.nvim_win_set_cursor(0, { 1, 0 })
-if vim.fn.diff_hlID(1, 1) == 0 and vim.fn.diff_filler(1) == 0 then
+api.nvim_win_set_cursor(0, { math.min(asked or 1, api.nvim_buf_line_count(file)), 0 })
+if not asked and vim.fn.diff_hlID(1, 1) == 0 and vim.fn.diff_filler(1) == 0 then
   vim.cmd('silent! normal! ]c')
 end
 

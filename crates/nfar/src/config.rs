@@ -15,6 +15,7 @@ Options:
       --nvim-config <WHAT>  bundled (default), user, or a path to an init file
       --nvim <PROGRAM>      Neovim to run (default: nvim)
       --far-keys            Far's F2/F7/F10 in the editor with your own config too
+      --review              Start with a review of what has changed in LEFT_DIR
       --config <FILE>       Settings file (default: see below)
       --choose <FILE>       Pick files for another program: instead of opening
                             them, write their paths to FILE, each ending in a
@@ -110,6 +111,8 @@ pub struct Config {
     pub cd_file: Option<PathBuf>,
     /// What is remembered between runs.
     pub state_file: Option<PathBuf>,
+    /// Start with a review of the changes in the first folder.
+    pub review: bool,
     pub keys: Keymap,
     pub menu: Vec<MenuItem>,
     /// As asked for; the rest is up to what is remembered.
@@ -125,7 +128,7 @@ pub enum Start {
 pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
     let mut args = args;
     let (mut nvim_config, mut program, mut file, mut far_keys) = (None, None, None, false);
-    let (mut choose, mut cd_file) = (None, None);
+    let (mut choose, mut cd_file, mut review) = (None, None, false);
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut only_dirs = false;
     while let Some(arg) = args.next() {
@@ -151,6 +154,7 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
                 };
             }
             Some("--far-keys") => far_keys = true,
+            Some("--review") => review = true,
             Some(s) if s.starts_with('-') => bail!("unknown option {s} (try --help)"),
             _ => dirs.push(arg.into()),
         }
@@ -180,6 +184,7 @@ pub fn load(args: impl Iterator<Item = OsString>) -> Result<Start> {
         state_file: state_dir().map(|d| d.join("nfar").join("state.json")),
         keys: Keymap::new(&settings.keys).context("bad [keys] in the settings")?,
         menu: settings.menu,
+        review,
         dirs: [resolve(dirs.first())?, resolve(dirs.get(1))?],
         cwd,
     })))

@@ -44,6 +44,10 @@ impl App {
         Self::start_with(args, |_| {})
     }
 
+    fn start_reviewing(setup: impl FnOnce(&Path)) -> Self {
+        Self::start_with(&["--review"], setup)
+    }
+
     fn start_with(args: &[&str], setup: impl FnOnce(&Path)) -> Self {
         let root = TempDir::new().unwrap();
         for dir in ["left", "right", "home/.config"] {
@@ -60,6 +64,7 @@ impl App {
 
     /// Start in the folder `cwd` of an `App` that has quit.
     fn launch(root: Arc<TempDir>, cwd: &str, args: &[&OsStr]) -> Self {
+        let reviews = args.contains(&OsStr::new("--review"));
         let pty = native_pty_system()
             .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
             .unwrap();
@@ -116,7 +121,7 @@ impl App {
             // crossterm asks the terminal what it supports; answer like a plain xterm.
             app.send("\x1b[?62c");
         }
-        app.wait("10Quit");
+        app.wait(if reviews { "10Close" } else { "10Quit" });
         app
     }
 
@@ -921,17 +926,30 @@ fn git_shows_in_the_panels_and_compares() {
     });
     // A commit from the shell shows when the panels come back.
     app.send(ALT_G);
-    app.wait("modified");
-    app.wait("Tab goes there");
-    app.send("a.t");
-    app.wait_gone("new.txt  ");
+    app.wait("main since last commit");
+    app.wait("1- alpha");
+    app.wait("1+ changed");
+    // What can't be had leaves what there was.
+    for _ in 0..2 {
+        app.send(F6);
+        app.wait("Changes since");
+        app.send("s");
+        app.wait("no main or master");
+        app.send("\r");
+        app.wait_gone("no main or master");
+        app.wait("1+ changed");
+    }
+    // Into the lines, and from there to Neovim.
     app.send("\r");
+    app.wait_gone("reviewed");
+    app.send("\r");
+    app.wait_gone("10Close");
     app.wait("alpha");
     app.wait("changed");
     app.send(F10);
-    app.wait("modified");
-    app.send("\x1b");
-    app.wait_gone("modified");
+    app.wait("10Close");
+    app.send("p");
+    app.wait("5Copy");
     // The cursor is on the file that was picked.
     app.send(ALT_D);
     app.wait("alpha");
@@ -943,6 +961,121 @@ fn git_shows_in_the_panels_and_compares() {
     app.until("the marks to go", || {
         !app.text().lines().any(|l| l.contains("a.txt") && l.contains('*'))
     });
+    app.quit();
+}
+
+/// Work of an agent on a branch: one commit, and something not committed yet.
+fn agents_work(root: &Path) {
+    let left = root.join("left");
+    let lines: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    fs::write(left.join("c.txt"), &lines).unwrap();
+    git(&left, &["init", "-q"]);
+    // For the git that nfar runs, too.
+    git(&left, &["config", "core.autocrlf", "false"]);
+    git(&left, &["add", "."]);
+    git(&left, &["commit", "-qm", "first"]);
+    git(&left, &["checkout", "-qb", "agent"]);
+    fs::write(left.join("b.txt"), "beta\ngamma\n").unwrap();
+    git(&left, &["commit", "-qam", "Add gamma"]);
+    fs::write(left.join("c.txt"), lines.replace(" 3\n", " three\n").replace(" 25\n", " 5²\n"))
+        .unwrap();
+    git(&left, &["worktree", "add", "-q", "-b", "other", "../tree", "main"]);
+}
+
+#[test]
+fn a_review_reads_rejects_and_notes() {
+    let mut app = App::start_reviewing(agents_work);
+    app.wait("agent since main");
+    app.wait("0 of 2 reviewed");
+    app.wait("2+ gamma");
+    // Reviewed: on to the next one.
+    app.send(" ");
+    app.wait("1 of 2 reviewed");
+    app.wait("3+ line three");
+
+    // The last of the two changes in it.
+    let file = app.path("left/c.txt");
+    let is = |changed: &[(&str, &str)]| {
+        let mut text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        for (from, to) in changed {
+            text = text.replace(&format!(" {from}\n"), &format!(" {to}\n"));
+        }
+        fs::read_to_string(&file).is_ok_and(|t| t == text)
+    };
+    assert!(is(&[("3", "three"), ("25", "5²")]));
+    app.send("\r");
+    app.wait_gone("reviewed");
+    app.send("]");
+    app.send(F8);
+    app.wait("Put back this one change? +1 -1");
+    app.send("\r");
+    app.until("the change to go", || is(&[("3", "three")]));
+    app.wait_gone("5²");
+    app.wait_gone("Reading");
+    app.send("u");
+    app.until("the change to come back", || is(&[("3", "three"), ("25", "5²")]));
+    app.wait("5²");
+    app.wait_gone("Reading");
+
+    // A note on the line, in a file for the agent.
+    app.send("[\x1b[B\x1b[B\x1b[B");
+    app.send("n");
+    app.wait("About: line 3");
+    app.send("Say 3\r");
+    app.wait_gone("About:");
+    app.wait("Say 3");
+    app.send(F5);
+    app.wait("1 note");
+    app.send("s");
+    app.wait("from the top of");
+    app.send("\r");
+    app.wait("Do you still need them");
+    app.send("\r");
+    app.wait_gone("Do you still");
+    let notes = fs::read_to_string(app.path("left/review-notes.md")).unwrap();
+    assert!(notes.contains("## c.txt\n\n- Removed line 3, `line 3`: Say 3\n"), "{notes}");
+
+    // While the user reads, the agent goes on.
+    // In one step: nfar refuses to touch a file that it saw half written.
+    fs::write(app.path("b.new"), "beta\ndelta\n").unwrap();
+    fs::rename(app.path("b.new"), app.path("left/b.txt")).unwrap();
+    app.send("\x1b");
+    app.wait("0 of 3 reviewed, 1 note");
+    // The whole file. The commit stays as it is.
+    app.send("\x1b[H");
+    app.wait("2+ delta");
+    app.send(F8);
+    app.wait("All its changes since main go.");
+    app.send("\r");
+    let rejected = app.path("left/b.txt");
+    app.until("the old version", || fs::read(&rejected).is_ok_and(|t| t == b"beta\n"));
+    app.wait("of 2 reviewed, 1 note");
+    app.send("\x1b");
+    app.wait("5Copy");
+
+    // What was noted is still there.
+    app.send(ALT_G);
+    app.wait("of 2 reviewed, 1 note");
+    app.send(F7);
+    app.wait("other, no changes");
+    app.send("\x1b");
+    app.wait_gone("other, no changes");
+    app.send(F6);
+    app.wait("Changes since");
+    app.send("l");
+    app.wait("agent since last commit");
+    app.send(F10);
+    app.wait("5Copy");
+    app.quit();
+}
+
+#[test]
+fn a_review_needs_a_repository() {
+    let mut app = App::start(&[]);
+    app.send(ALT_G);
+    app.wait("not in a Git repository");
+    app.send("\r");
+    app.wait("5Copy");
     app.quit();
 }
 

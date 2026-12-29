@@ -1,0 +1,25 @@
+╔══════════════ agent since main ══════════════╗╔══════════════════ src/a/long/way/down/to/日本語.rs ══════════════18:24
+║ ! src/both.rs                              +4║║─────── fn main() { ──────────────────────────────────────────────────║
+║√A src/new.rs                             +120║║    9      let x = 1;                                                 ║
+║ M src/a/long/way/down/to/日本語.rs     +12 -3║║   10-     old(x);                                                    ║
+║ D README.md                               -80║║   10+     new(x, "日本語", "a line that is too long for this");      ║
+║                                              ║║       Why?                                                           ║
+║                                              ║║                                                                      ║
+║                                              ║║                                                                      ║
+║                                              ║║                                                                      ║
+║                                              ║║                                                                      ║
+╚══════════ 1 of 4 reviewed, 1 note ═══════════╝╚══════════════════════════════════════════════════════════════════════╝
+1Help     2Stage    3View     4Edit     5Notes    6Since    7Trees    8Reject   9         10Close   11        12        
+--- colours ---
+...................................................................cccccccccccccccccccccccccccccccccc..............ccccc
+..r..............................................yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.
+.cccccccccccccccccccccccccccccccccccccccccccccc.........................................................................
+.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy..cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.
+..y..............................................++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++.
+.................................................gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.
+........................................................................................................................
+........................................................................................................................
+........................................................................................................................
+........................................................................................................................
+........................................................................................................................
+nccccccccnnccccccccnnccccccccnnccccccccnnccccccccnnccccccccnnccccccccnnccccccccnnccccccccnnncccccccnnncccccccnnncccccccc

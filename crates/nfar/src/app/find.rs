@@ -3,7 +3,6 @@
 use super::*;
 use nfar_core::PickItem;
 use nfar_find::{FileHit, Finder, Found, LineHit, Search, SearchRequest};
-use nfar_git::Change;
 use nfar_nvim::QuickfixItem;
 use nfar_state::{Place, PlaceKind};
 use nfar_ui::{Field, Form, FormResult, PickResult, Picker};
@@ -19,7 +18,6 @@ pub(super) enum Pick {
     Files { finder: Finder, root: PathBuf, hits: Vec<FileHit> },
     Lines { search: Search, root: PathBuf, hits: Vec<LineHit> },
     Folders { side: Side, places: Vec<Place> },
-    Changes { root: PathBuf, all: Vec<Change>, shown: Vec<Change> },
 }
 
 /// What the user wants with the item under the cursor.
@@ -304,11 +302,6 @@ impl App {
             PickResult::Typed(text) => match &mut pick {
                 Pick::Files { finder, .. } => finder.query(&text),
                 Pick::Folders { .. } => self.list_folders(&mut picker, &mut pick, &text, true),
-                Pick::Changes { root, all, shown } => {
-                    let (left, items) = git::filter(root, all, &text);
-                    picker.set_items(items, true);
-                    *shown = left;
-                }
                 Pick::Lines { .. } => {}
             },
             PickResult::Deleted(index) => {
@@ -329,26 +322,6 @@ impl App {
             Pick::Folders { side, places } => {
                 if let Some(place) = places.get(index) {
                     self.go(side, place.path.clone());
-                }
-            }
-            Pick::Changes { root, all, shown } => {
-                let Some(change) = shown.get(index) else { return };
-                let path = change.path.clone();
-                match wish {
-                    Wish::GoTo => return self.reveal(&path),
-                    Wish::Usual => self.compare(path),
-                    // There is only the old version left to see.
-                    Wish::View | Wish::Edit if change.deleted => self.compare(path),
-                    Wish::View | Wish::Edit => {
-                        self.open_editor(path, wish == Wish::View, StartAt::Top)
-                    }
-                }
-                let list = Some((picker, Pick::Changes { root, all, shown }));
-                match &mut self.comparing {
-                    // Kept until there is something to show.
-                    Some(comparing) if self.editor.is_none() => comparing.list = list,
-                    _ if self.editor.is_some() => self.results = list,
-                    _ => {}
                 }
             }
             Pick::Files { root, hits, .. } => {
@@ -377,7 +350,7 @@ impl App {
     }
 
     /// Show a file or folder in the panel, under the cursor.
-    fn reveal(&mut self, path: &Path) {
+    pub(super) fn reveal(&mut self, path: &Path) {
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
         if self.panel().dir != dir {
             self.go(self.active, dir.to_owned());

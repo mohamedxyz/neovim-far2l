@@ -868,6 +868,23 @@ fn compare(s: &Sandbox, config: NvimConfig) -> (Editor, PathBuf) {
 }
 
 #[test]
+fn compare_goes_to_the_line_asked_for() {
+    let s = Sandbox::new();
+    let (now, older) = versions(&s);
+    // The last is of a file that has got shorter since.
+    for (line, shown) in [(1, "1:1"), (33, "33:1"), (100, "60:1")] {
+        let mut options = s.options(NvimConfig::Bundled, Some(now.clone()));
+        options.compare_with = Some(older.clone());
+        options.start = StartAt::Position(line, 1);
+        let mut e = s.spawn(options);
+        e.at(&now);
+        assert_eq!(e.cursor_line(&s), shown);
+        e.command("q");
+        assert_eq!(e.exit(), Status::Exited);
+    }
+}
+
+#[test]
 fn compare_shows_the_older_version_on_the_left() {
     for config in [NvimConfig::Bundled, NvimConfig::User] {
         let s = Sandbox::new();

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use job::{JobHandle, start};
+pub use job::{JobHandle, start, system_trash};
 pub use list::read_dir;
 pub use mask::matches_mask;
 pub use open::{OpensAs, open_with_system, opens_as};

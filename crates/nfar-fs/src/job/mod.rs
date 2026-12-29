@@ -42,7 +42,8 @@ pub fn start(request: JobRequest, events: Sender<JobEvent>) -> JobHandle {
     start_with(request, events, Box::new(system_trash))
 }
 
-fn system_trash(path: &Path) -> io::Result<()> {
+/// Move something to the system's trash.
+pub fn system_trash(path: &Path) -> io::Result<()> {
     #[allow(unused_mut)]
     let mut context = trash::TrashContext::new();
     #[cfg(target_os = "macos")]

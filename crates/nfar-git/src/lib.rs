@@ -1,12 +1,18 @@
 //! What Git knows about the folders on screen, asked of the user's own `git`.
 
+mod patch;
 mod repo;
+mod review;
+mod reviewer;
 mod run;
 mod status;
 mod watch;
 
 use anyhow::{Context, Result};
 use nfar_core::Mark;
+pub use patch::{Line, LineKind, Patch};
+pub use review::{Against, Commit, File, Kind, Rejected, Review, Worktree};
+pub use reviewer::Reviewer;
 use run::Runner;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -102,10 +108,59 @@ impl Git {
     }
 }
 
-/// The content of a file in the last commit; empty if it was not there. Blocks for a moment.
+fn runner() -> Result<Runner> {
+    Runner::find().context("there is no git program on the path")
+}
+
+/// The content of a file in the last commit; empty if it was not there. Blocks for
+/// a moment, as does everything below.
 pub fn last_committed(file: &Path) -> Result<Vec<u8>> {
-    let runner = Runner::find().context("there is no git program on the path")?;
-    repo::last_committed(&runner, file)
+    repo::last_committed(&runner()?, file)
+}
+
+impl Review {
+    /// The content of a file as it was; empty if it was not there.
+    pub fn older(&self, file: &File) -> Result<Vec<u8>> {
+        review::older(&runner()?, self, file)
+    }
+
+    /// Make the file what it was, on the disk and in the index. A new file is given
+    /// to `remove`. Fails if the file is not as this review has seen it.
+    pub fn reject(
+        &self,
+        file: &File,
+        remove: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Rejected> {
+        review::reject(&runner()?, self, file, remove)
+    }
+
+    /// The same for one hunk of it, as `Patch::hunk` gives it.
+    pub fn reject_hunk(&self, file: &File, hunk: &[Line]) -> Result<Rejected> {
+        review::reject_hunk(&runner()?, self, file, hunk)
+    }
+
+    /// Stage the files as they are. Returns how many were left alone, because they
+    /// are not as this review has seen them.
+    pub fn stage(&self, files: &[File]) -> Result<usize> {
+        review::stage(&runner()?, &self.root, files)
+    }
+
+    /// The latest commits, the last one first.
+    pub fn commits(&self) -> Result<Vec<Commit>> {
+        review::commits(&runner()?, &self.root)
+    }
+
+    /// All working trees of the repository, the main one first.
+    pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        review::worktrees(&runner()?, &self.root)
+    }
+}
+
+impl Rejected {
+    /// Undo it, unless something has been written there since.
+    pub fn take_back(&self) -> Result<()> {
+        review::take_back(&runner()?, self)
+    }
 }
 
 #[cfg(test)]

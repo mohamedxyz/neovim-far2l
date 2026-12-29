@@ -36,6 +36,7 @@ pub(super) enum Report {
         path: PathBuf,
         older: Result<Vec<u8>>,
     },
+    Review(review::Done),
 }
 
 /// What a file is brought here for.
@@ -195,6 +196,10 @@ impl App {
             Report::Committed { path, older } => {
                 self.fetching -= 1;
                 self.compared(path, older);
+            }
+            Report::Review(done) => {
+                self.fetching -= 1;
+                self.review_done(done);
             }
         }
     }

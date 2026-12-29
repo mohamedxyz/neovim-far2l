@@ -1,9 +1,11 @@
+mod clipboard;
 mod editor;
 mod elsewhere;
 mod find;
 mod git;
 mod project;
 mod quick;
+mod review;
 mod undo;
 
 use crate::color::Depth;
@@ -69,6 +71,8 @@ enum AppEvent {
     Found,
     /// Git has.
     Git,
+    /// The review has.
+    Review,
     /// Something in an archive or on another machine is done.
     Elsewhere(elsewhere::Report),
     /// Neovim or the shell has something new to show.
@@ -135,6 +139,7 @@ enum Ask {
         after: Vec<OsString>,
     },
     Trust(ProjectMenu),
+    Review(review::Question),
 }
 
 enum Overlay {
@@ -143,6 +148,8 @@ enum Overlay {
     /// With the project's folder for commands that come from one.
     UserMenu(ListMenu, Vec<(MenuItem, Option<PathBuf>)>),
     Drives(ListMenu, Side, Vec<PathBuf>),
+    /// What a review can be of.
+    Choices(ListMenu, Vec<review::Choice>),
     Search(Box<Form>),
     Picker(Box<Picker>, find::Pick),
 }
@@ -198,6 +205,10 @@ pub struct App {
     kept: Option<Editor>,
     git: Git,
     quick: Option<quick::QuickView>,
+    /// It has the screen while it is open and no editor is.
+    review: Option<review::Reviewing>,
+    /// What was rejected in reviews, the latest last.
+    rejected: Vec<nfar_git::Rejected>,
     vfs: Vfs,
     /// Folders on their way to each panel; an empty path while connecting.
     awaited: [Option<PathBuf>; 2],
@@ -277,6 +288,8 @@ impl App {
             kept: None,
             git,
             quick: None,
+            review: None,
+            rejected: Vec::new(),
             vfs: Vfs::default(),
             awaited: [None, None],
             ahead: None,
@@ -301,6 +314,9 @@ impl App {
         app.reread(Side::Left);
         app.reread(Side::Right);
         app.rewatch();
+        if app.config.review {
+            app.open_review();
+        }
         Ok(app)
     }
 
@@ -458,6 +474,7 @@ impl App {
             }
             AppEvent::Elsewhere(report) => self.report(report),
             AppEvent::Git => self.show_marks(),
+            AppEvent::Review => self.review_news(),
             AppEvent::Job(event) => self.job_event(event),
             AppEvent::OpenFailed(path, why) => {
                 let name = path.file_name().map(display_name).unwrap_or_default();
@@ -504,6 +521,7 @@ impl App {
         let clock = self.corner();
         let labels = self.config.keys.labels();
         let preview = self.preview();
+        let panels = self.visible != [false; 2];
         let mut shape = CursorShape::Bar;
         terminal.draw(|frame| {
             let area = frame.area();
@@ -519,6 +537,9 @@ impl App {
                     keybar::draw_editor(bar, buf, view_only);
                 }
                 cursor = draw_grid(body, buf, &grid);
+            } else if let Some(review) = self.review.as_mut().filter(|_| panels) {
+                review.screen.draw(area, buf, &clock);
+                cursor = None;
             } else {
                 let grid: Option<CellGrid> = (self.visible != [true; 2])
                     .then(|| self.shell.as_ref().map(Shell::grid))
@@ -548,7 +569,14 @@ impl App {
                     menu.draw(area, buf);
                     cursor = None;
                 }
-                (Some(Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..)), _) => {
+                (
+                    Some(
+                        Overlay::UserMenu(menu, _)
+                        | Overlay::Drives(menu, ..)
+                        | Overlay::Choices(menu, _),
+                    ),
+                    _,
+                ) => {
                     menu.draw(area, buf);
                     cursor = None;
                 }
@@ -642,6 +670,9 @@ impl App {
                 return;
             }
         }
+        if self.review.is_some() {
+            return self.review_key(key);
+        }
         self.panel_key(key);
     }
 
@@ -699,7 +730,9 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.key(key)),
             Overlay::Menu(menu) => Outcome::Menu(menu.key(key)),
-            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) => Outcome::List(menu.key(key)),
+            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) | Overlay::Choices(menu, _) => {
+                Outcome::List(menu.key(key))
+            }
             Overlay::Search(form) => Outcome::Form(form.key(key)),
             // Handled above; it needs the rest of the app.
             Overlay::Picker(..) => Outcome::List(ListResult::Open),
@@ -714,7 +747,7 @@ impl App {
         self.overlay_input(|overlay| match overlay {
             Overlay::Dialog(dialog, _) => Outcome::Dialog(dialog.mouse(area, mouse)),
             Overlay::Menu(menu) => Outcome::Menu(menu.mouse(area, mouse)),
-            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) => {
+            Overlay::UserMenu(menu, _) | Overlay::Drives(menu, ..) | Overlay::Choices(menu, _) => {
                 Outcome::List(menu.mouse(area, mouse))
             }
             Overlay::Search(form) => Outcome::Form(form.mouse(area, mouse)),
@@ -744,6 +777,11 @@ impl App {
                     self.go(side, drive);
                 }
             }
+            (Outcome::List(ListResult::Chosen(index)), Overlay::Choices(_, choices)) => {
+                if let Some(choice) = choices.into_iter().nth(index) {
+                    self.review_other(choice);
+                }
+            }
             (Outcome::List(ListResult::Chosen(index)), Overlay::UserMenu(_, items)) => {
                 if let Some((item, root)) = items.get(index) {
                     self.run_menu_item(item, root.as_deref());
@@ -767,7 +805,7 @@ impl App {
                     if let Some(shell) = &mut self.shell {
                         shell.paste(text);
                     }
-                } else {
+                } else if self.review.is_none() {
                     self.command_line.insert(text);
                 }
             }
@@ -802,6 +840,9 @@ impl App {
                 shell.mouse(mouse);
             }
             return;
+        }
+        if self.review.is_some() {
+            return self.review_mouse(mouse);
         }
         let areas = panel_areas(area);
         let at = Position { x: mouse.column, y: mouse.row };
@@ -948,7 +989,7 @@ impl App {
             Command::SearchText => self.ask_search(),
             Command::Folders => self.show_folders(side),
             Command::Bookmark => self.toggle_bookmark(),
-            Command::Changes => self.show_changes(),
+            Command::Changes => self.open_review(),
             Command::Diff => {
                 if let Some(entry) = self.panel().current().filter(|e| !e.is_dir) {
                     self.compare(self.panel().dir.join(&entry.name));
@@ -1011,6 +1052,7 @@ impl App {
 
     fn answer(&mut self, ask: Ask, answer: Option<(usize, String)>) {
         match ask {
+            Ask::Review(question) => self.review_answer(question, answer),
             Ask::Info | Ask::Unsent(_) => {}
             Ask::Quit(yes) => self.quit = matches!(answer, Some((button, _)) if button == yes),
             Ask::MakeFolder(dir) => {
@@ -1582,6 +1624,7 @@ impl App {
     fn show_panels(&mut self) {
         self.command_started = None;
         self.visible = [true; 2];
+        self.refresh_review();
         self.follow_shell();
         self.reread(Side::Left);
         self.reread(Side::Right);
@@ -1843,7 +1886,7 @@ Alt+F1 Alt+F2 change drive, left and right
 Arrows or Ctrl+H J K L move, Tab panel, Ins select
 + - * select by mask, Alt+H hidden, Ctrl+1..3 view
 Ctrl+P find a file, Alt+F7 or Ctrl+F search in files
-Alt+G changed files, Alt+D compare with the last commit
+Alt+G review changes, Alt+D compare with last commit
 F12 back to the editor, Shift+F6 edit names as text
 Enter runs or opens a file, Alt+S connects by SSH
 Ctrl+Q quick view, Ctrl+Z take back a move or rename

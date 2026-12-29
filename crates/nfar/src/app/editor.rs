@@ -3,7 +3,6 @@
 use super::*;
 use nfar_fs::Renames;
 use nfar_nvim::QuickfixItem;
-use nfar_ui::Picker;
 use tempfile::TempPath;
 
 pub(super) struct Editor {
@@ -47,8 +46,7 @@ pub(super) struct Comparing {
     path: PathBuf,
     /// The panel's folder when it was asked for.
     from: PathBuf,
-    /// The list it was picked from, to go back to.
-    pub list: Option<(Box<Picker>, find::Pick)>,
+    start: StartAt,
 }
 
 /// What to open, beyond the file itself.
@@ -168,11 +166,21 @@ impl App {
         if self.only_here("Cannot compare") {
             return;
         }
+        self.compare_with(path, StartAt::Top, nfar_git::last_committed);
+    }
+
+    /// The file next to what `older` gets of it.
+    pub(super) fn compare_with(
+        &mut self,
+        path: PathBuf,
+        start: StartAt,
+        older: impl FnOnce(&Path) -> anyhow::Result<Vec<u8>> + Send + 'static,
+    ) {
         let from = self.panel().dir.clone();
-        self.comparing = Some(Comparing { path: path.clone(), from, list: None });
+        self.comparing = Some(Comparing { path: path.clone(), from, start });
         self.fetching += 1;
         self.away(move |_| {
-            let older = nfar_git::last_committed(&path);
+            let older = older(&path);
             elsewhere::Report::Committed { path, older }
         });
     }
@@ -185,15 +193,12 @@ impl App {
             return;
         }
         match older {
-            Ok(older) => self.show_compared(path, &older),
+            Ok(older) => self.show_compared(path, &older, asked.start),
             Err(e) => self.error("Cannot compare", format!("{e:#}")),
-        }
-        if self.editor.is_some() {
-            self.results = asked.list;
         }
     }
 
-    fn show_compared(&mut self, path: PathBuf, older: &[u8]) {
+    fn show_compared(&mut self, path: PathBuf, older: &[u8], start: StartAt) {
         // The ending tells Neovim how to colour it.
         let suffix = path.extension().map_or(OsString::new(), |e| {
             let mut suffix = OsString::from(".");
@@ -204,11 +209,11 @@ impl App {
         if !path.exists() {
             return self.view_text("deleted-", &suffix, older, StartAt::Top);
         }
-        match temporary("last-commit-", &suffix, older) {
+        match temporary("before-", &suffix, older) {
             Ok(file) => {
                 let how = Opening {
                     view_only: false,
-                    start: StartAt::Top,
+                    start,
                     compare_with: Some(file.to_path_buf()),
                     purpose: Purpose::Compare { _older: file },
                 };
@@ -287,6 +292,7 @@ impl App {
         if let Some((picker, pick)) = self.results.take() {
             self.overlay = Some(Overlay::Picker(picker, pick));
         }
+        self.refresh_review();
         self.reread(Side::Left);
         self.reread(Side::Right);
         if let Some(name) =

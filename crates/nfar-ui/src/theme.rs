@@ -104,4 +104,8 @@ pub const MARK_STAGED: Style = style(Far::LightGreen, Far::Blue);
 pub const MARK_UNTRACKED: Style = style(Far::LightGrey, Far::Blue);
 /// Light grey would fade into the cursor bar.
 pub const MARK_UNTRACKED_CURSOR: Style = style(Far::White, Far::Cyan);
+/// Lines that a change has added or removed, and what the user says about them.
+pub const LINE_ADDED: Style = style(Far::White, Far::Green);
+pub const LINE_REMOVED: Style = style(Far::White, Far::Red);
+pub const LINE_NOTE: Style = style(Far::Black, Far::LightGrey);
 pub const SHADOW: Style = style(Far::DarkGrey, Far::Black);

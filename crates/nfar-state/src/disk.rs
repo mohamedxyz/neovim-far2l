@@ -94,7 +94,7 @@ fn link_target(file: &Path) -> Result<PathBuf> {
     bail!("too many links at {}", file.display())
 }
 
-fn create_folder(folder: &Path) -> io::Result<()> {
+pub fn create_folder(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -142,7 +142,7 @@ fn set_aside(file: &Path) -> io::Result<()> {
 
 /// All or nothing: a temporary file, which only the user can read from the
 /// start, is renamed over the old one.
-fn replace(folder: &Path, file: &Path, text: &[u8]) -> io::Result<()> {
+pub fn replace(folder: &Path, file: &Path, text: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::Builder::new().prefix(".state-").suffix(".tmp").tempfile_in(folder)?;
     temp.write_all(text)?;
     temp.as_file().sync_all()?;

@@ -4,6 +4,7 @@ mod data;
 mod disk;
 mod json;
 mod places;
+mod reviews;
 mod shell;
 
 use anyhow::Result;
@@ -12,6 +13,7 @@ use nfar_core::{SortMode, ViewMode};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use reviews::{Note, Reviews};
 pub use shell::shell_init;
 
 /// How a panel was left.

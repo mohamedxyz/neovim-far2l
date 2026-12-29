@@ -77,7 +77,7 @@ pub fn status(runner: &Runner, root: &Path) -> Result<Status> {
 
 /// Filters are programs that `git status` runs on changed files. Those the
 /// repository itself names give way to the user's own, or to none.
-fn filter_overrides(runner: &Runner, root: &Path) -> Result<Vec<OsString>> {
+pub fn filter_overrides(runner: &Runner, root: &Path) -> Result<Vec<OsString>> {
     let query = ["config", "--show-scope", "-z", "--get-regexp", r"^filter\."];
     let out = runner.run(root, &query)?;
     // 1 means that nothing matched.

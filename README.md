@@ -1,6 +1,7 @@
 # nfar
 
-Two blue panels, a row of F-keys, and real Neovim behind `F4`.
+Two blue panels, a row of F-keys, real Neovim behind `F4`, and a screen for checking
+what your coding agent did.
 
 nfar is a file manager for Linux, Windows and macOS in the style of
 [far2l](https://github.com/elfmz/far2l), written in Rust. The editor and viewer
@@ -115,7 +116,7 @@ Other programs can use the same picker with `nfar --choose FILE`.
 
 | Git | |
 |---|---|
-| `Alt+G` | All changed files. `Enter` compares one with the last commit |
+| `Alt+G` | [Review](#checking-what-an-agent-did) everything that has changed |
 | `Alt+D` | Compare the file under the cursor with the last commit |
 
 | The rest | |
@@ -135,6 +136,36 @@ Type a command and press Enter to run it in the panel's folder. The panels come
 back when it finishes; `Ctrl+O` shows the output. If you `cd` in the shell, the panel
 goes there too. Commands run in your `$SHELL`, or in PowerShell on Windows. A command
 that starts with a space stays out of the history.
+
+## Checking what an agent did
+
+`Alt+G`, or `nfar --review` from the shell, shows every changed file with its lines
+beside it. On a branch with commits of its own that is everything since the branch
+started, committed or not; otherwise it is what differs from the last commit. The
+screen keeps up while the agent works.
+
+| In the review | |
+|---|---|
+| `Enter`, `Tab` | Read the file's lines, and back to the list. `Enter` in the lines shows old and new side by side in Neovim |
+| `Space` | Reviewed: on to the next file. The mark goes away if the file changes again |
+| `F8` | In the list, reject the whole file; in the lines, only the change under the cursor |
+| `U` | Take back a rejection, until you quit nfar |
+| `N` | Write a note about the line or the file. An empty one goes away |
+| `F5` | Copy all notes, or save them as Markdown, to give to the agent |
+| `F2` | Stage the files marked as reviewed |
+| `F3` `F4` | View or edit the file, at the same line |
+| `F6` | Compare with the last commit, the start of the branch, or an older commit |
+| `F7` | Go to another worktree, with what has been done in each |
+| `Alt+Down` `Alt+Up`, or `]` `[` | Next change, last change |
+| `P` `Ctrl+O` `Esc` | Show the file in the panel, the shell, back |
+
+Rejecting puts the file back as it was, also in Git's index; a new file goes to the
+trash. nfar refuses if the file has changed since you looked at it. Marks and notes are
+kept next to nfar's other state, not in your repository. nfar runs no agent itself, and
+works with any of them.
+
+Copying uses your terminal's clipboard support, plus `wl-copy`, `xclip` or `pbcopy` if
+you have it. If nothing arrives, save the notes as a file.
 
 ## Git
 
@@ -185,6 +216,7 @@ you the commands and asks before it uses them, and asks again when the file chan
 
 Folders, bookmarks, sorting and command history are remembered in
 `~/.local/state/nfar/state.json`, or `%LOCALAPPDATA%\nfar\state.json` on Windows.
+Reviews are in the folder `reviews` beside it.
 
 Commands for `[keys]`: `help` `user_menu` `view` `edit` `edit_new` `open` `copy`
 `move` `make_folder` `delete` `wipe` `menu` `quit` `switch_panel` `swap_panels`

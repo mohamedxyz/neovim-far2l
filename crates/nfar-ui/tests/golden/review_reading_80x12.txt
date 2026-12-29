@@ -1,0 +1,25 @@
+╔══════════════════════ src/a/long/way/down/to/日本語.rs ══════════════════18:24
+║─────── fn main() { ──────────────────────────────────────────────────────────║
+║    9      let x = 1;                                                         ║
+║   10-     old(x);                                                            ║
+║   10+     new(x, "日本語", "a line that is too long for this");              ║
+║       Why?                                                                   ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+║                                                                              ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+1Help   2Stage  3View   4Edit   5Notes  6Since  7Trees  8Reject 9       10Close 
+--- colours ---
+.......................cccccccccccccccccccccccccccccccccc..................ccccc
+.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.
+................................................................................
+.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.
+.++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++.
+.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.
+................................................................................
+................................................................................
+................................................................................
+................................................................................
+................................................................................
+nccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnccccccnnncccccc

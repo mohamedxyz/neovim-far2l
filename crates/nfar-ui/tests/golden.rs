@@ -8,7 +8,10 @@ use common::*;
 use nfar_core::{
     KeyCode, KeyModifiers, Mark, PanelState, PickItem, Preview, Progress, Side, ViewMode,
 };
-use nfar_ui::{Dialog, Field, Form, InputLine, Picker, ScreenView, TopMenu, draw_screen, theme};
+use nfar_ui::{
+    Dialog, Field, Form, InputLine, LineLook, Picker, ReviewLine, ReviewRow, ReviewScreen,
+    ScreenView, TopMenu, draw_screen, theme,
+};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -18,7 +21,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 const CYAN: Color = Color::Rgb(0, 0x80, 0x80);
-const LEGEND: [(char, &str, Style); 20] = [
+const LEGEND: [(char, &str, Style); 23] = [
     ('.', "panel", theme::PANEL),
     ('y', "selected, column title", theme::PANEL_SELECTED),
     ('c', "cursor, active title, input, clock", theme::PANEL_CURSOR),
@@ -39,6 +42,9 @@ const LEGEND: [(char, &str, Style); 20] = [
     ('q', "quiet text in a list", theme::MENU_DIM),
     ('Q', "quiet text in the current row", theme::MENU_CURRENT_DIM),
     ('u', "untracked mark", theme::MARK_UNTRACKED),
+    ('+', "added line", theme::LINE_ADDED),
+    ('-', "removed line", theme::LINE_REMOVED),
+    ('b', "key label", theme::KEYBAR_LABEL),
 ];
 
 fn colours(buf: &Buffer) -> Vec<String> {
@@ -304,5 +310,48 @@ fn commands_menu() {
         menu.key(key(KeyCode::Right));
         menu.draw(buf.area, &mut buf);
         check(&format!("menu_commands_80x{height}"), &buf);
+    }
+}
+
+#[test]
+fn review() {
+    let row = |mark, name: &str, counts: &str| ReviewRow {
+        mark,
+        name: name.into(),
+        counts: counts.into(),
+        ..Default::default()
+    };
+    let line = |look, number, text: &str| ReviewLine { look, number, text: text.into() };
+    let mut screen = ReviewScreen {
+        title: "agent since main".into(),
+        totals: "1 of 4 reviewed, 1 note".into(),
+        rows: vec![
+            ReviewRow { warning: true, ..row("!", "src/both.rs", "+4") },
+            ReviewRow { reviewed: true, ..row("A", "src/new.rs", "+120") },
+            ReviewRow { noted: true, ..row("M", "src/a/long/way/down/to/日本語.rs", "+12 -3") },
+            row("D", "README.md", "-80"),
+        ],
+        name: "src/a/long/way/down/to/日本語.rs".into(),
+        lines: vec![
+            line(LineLook::Hunk, None, "fn main() {"),
+            line(LineLook::Same, Some(9), "    let x = 1;"),
+            line(LineLook::Removed, Some(10), "    old(x);"),
+            line(
+                LineLook::Added,
+                Some(10),
+                "    new(x, \"日本語\", \"a line that is too long for this\");",
+            ),
+            line(LineLook::Note, None, "Why?"),
+        ],
+        row: 1,
+        ..Default::default()
+    };
+    for (width, height, reading) in [(80, 12, false), (80, 12, true), (120, 12, true)] {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        (screen.reading, screen.line) = (reading, 2);
+        screen.draw(area, &mut buf, "18:24");
+        let how = if reading { "reading_" } else { "" };
+        check(&format!("review_{how}{width}x{height}"), &buf);
     }
 }

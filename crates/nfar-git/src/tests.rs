@@ -643,3 +643,367 @@ mod unix {
         assert_eq!(repo::status(&runner, &repo).unwrap().entries.len(), 3000);
     }
 }
+
+// ---- reviews ----
+
+impl Lab {
+    fn review(&self, repo: &Path, against: &Against) -> Review {
+        review::review(&self.runner(), repo, against, &mut Default::default()).unwrap()
+    }
+
+    fn patch(&self, review: &Review, name: &str) -> Patch {
+        review::patch(&self.runner(), review, file(review, name)).unwrap()
+    }
+
+    fn reject(&self, review: &Review, name: &str) -> Result<Rejected> {
+        let remove = |path: &Path| Ok(fs::remove_file(path)?);
+        review::reject(&self.runner(), review, file(review, name), remove)
+    }
+
+    /// What `git status` says, a line for each file.
+    fn status(&self, repo: &Path) -> String {
+        self.git(repo, &["status", "--porcelain", "--untracked-files=all"])
+    }
+}
+
+fn file<'a>(review: &'a Review, name: &str) -> &'a File {
+    let named = |f: &&File| f.path == Path::new(name);
+    review.files.iter().find(named).unwrap_or_else(|| panic!("no {name} in {review:?}"))
+}
+
+type Reviewed = (String, Kind, Option<(usize, usize)>);
+
+/// Name, kind and counted lines of each file.
+fn reviewed(review: &Review) -> Vec<Reviewed> {
+    let name = |f: &File| f.path.to_string_lossy().replace('\\', "/");
+    review.files.iter().map(|f| (name(f), f.kind, f.lines)).collect()
+}
+
+/// As in the output of `git diff`.
+fn shown(patch: &Patch) -> String {
+    let line = |l: &Line| {
+        let sign = match l.kind {
+            LineKind::Hunk => '@',
+            LineKind::Same => ' ',
+            LineKind::Added => '+',
+            LineKind::Removed => '-',
+        };
+        format!("{sign}{}", String::from_utf8_lossy(&l.text).trim_end())
+    };
+    patch.lines.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+const TWENTY: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
+
+/// A commit, and then one change of each kind.
+fn worked_on(lab: &Lab) -> PathBuf {
+    let repo = lab.repo("r");
+    for name in ["changed", "src/moved", "gone", "staged", "same"] {
+        write(&repo.join(name), &format!("{name}\n{TWENTY}"));
+    }
+    fs::write(repo.join("binary"), b"\0one").unwrap();
+    lab.commit(&repo);
+    write(&repo.join("changed"), &format!("changed\n{TWENTY}").replace("\n3\n", "\nthree\n"));
+    write(&repo.join("staged"), "staged\n");
+    lab.git(&repo, &["add", "staged"]);
+    lab.git(&repo, &["mv", "src/moved", "src/there"]);
+    fs::remove_file(repo.join("gone")).unwrap();
+    fs::write(repo.join("binary"), b"\0two").unwrap();
+    write(&repo.join("new/one"), "a\nb");
+    repo
+}
+
+#[test]
+fn a_review_lists_every_kind_of_change() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let review = lab.review(&repo, &Against::Auto);
+    assert_eq!((review.branch.as_str(), review.against.clone()), ("main", Against::LastCommit));
+    assert_eq!(
+        reviewed(&review),
+        [
+            ("binary".into(), Kind::Changed, None),
+            ("changed".into(), Kind::Changed, Some((1, 1))),
+            ("gone".into(), Kind::Deleted, Some((0, 21))),
+            ("new/one".into(), Kind::New, Some((2, 0))),
+            ("src/there".into(), Kind::Renamed, Some((0, 0))),
+            ("staged".into(), Kind::Changed, Some((0, 20))),
+        ]
+    );
+    let patch = lab.patch(&review, "changed");
+    assert_eq!(shown(&patch), "@\n changed\n 1\n 2\n-3\n+three\n 4\n 5\n 6");
+    assert_eq!((patch.lines[4].old, patch.lines[5].new), (Some(4), Some(4)));
+    assert_eq!(shown(&lab.patch(&review, "new/one")), "@new file\n+a\n+b");
+    assert_eq!(lab.patch(&review, "binary").remark, "This is a binary file.");
+    assert_eq!(lab.patch(&review, "src/there").remark, "Renamed, with nothing else changed.");
+    let older = |name| review::older(&lab.runner(), &review, file(&review, name)).unwrap();
+    assert_eq!(older("src/there"), format!("src/moved\n{TWENTY}").as_bytes());
+    assert_eq!(older("new/one"), b"");
+}
+
+#[test]
+fn a_review_sees_what_was_committed_on_the_branch() {
+    let lab = Lab::new();
+    let repo = lab.repo("r");
+    let empty = lab.review(&repo, &Against::Auto);
+    assert!(empty.files.is_empty());
+    write(&repo.join("first"), "1\n");
+    assert_eq!(lab.review(&repo, &Against::Auto).files.len(), 1);
+    lab.commit(&repo);
+    assert!(
+        review::review(&lab.runner(), &repo, &Against::Branch, &mut review::Cache::default())
+            .is_err()
+    );
+
+    lab.git(&repo, &["checkout", "-qb", "agent"]);
+    write(&repo.join("second"), "2\n");
+    lab.commit(&repo);
+    write(&repo.join("third"), "3\n");
+    lab.commit(&repo);
+    // Meanwhile on main; this is not the agent's work.
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    write(&repo.join("elsewhere"), "x\n");
+    lab.commit(&repo);
+    lab.git(&repo, &["checkout", "-q", "agent"]);
+
+    let names = |review: &Review| -> Vec<String> {
+        reviewed(review).into_iter().map(|(name, ..)| name).collect()
+    };
+    let review = lab.review(&repo, &Against::Auto);
+    assert_eq!((review.since.as_str(), review.against.clone()), ("main", Against::Branch));
+    assert_eq!(names(&review), ["second", "third"]);
+    assert!(names(&lab.review(&repo, &Against::LastCommit)).is_empty());
+    write(&repo.join("fourth"), "4\n");
+    assert_eq!(names(&lab.review(&repo, &Against::LastCommit)), ["fourth"]);
+    assert_eq!(names(&lab.review(&repo, &Against::Auto)), ["fourth", "second", "third"]);
+
+    let commits = review::commits(&lab.runner(), &repo).unwrap();
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[0].subject, "step");
+    let since = lab.review(&repo, &Against::Commit(commits[1].id.clone()));
+    assert_eq!(names(&since), ["fourth", "third"]);
+}
+
+#[test]
+fn rejecting_and_taking_it_back() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let before = lab.status(&repo);
+    let names = ["binary", "changed", "gone", "new/one", "src/there", "staged"];
+    let content = |name: &str| fs::read(repo.join(name)).ok();
+    let contents = || names.map(content);
+    let (was, mut rejected) = (contents(), Vec::new());
+    for name in names {
+        // Each time as it is then, the way it is on the screen.
+        let review = lab.review(&repo, &Against::LastCommit);
+        rejected.push(lab.reject(&review, name).unwrap());
+    }
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(content("gone").unwrap(), format!("gone\n{TWENTY}").as_bytes());
+    assert_eq!(content("src/moved").unwrap(), format!("src/moved\n{TWENTY}").as_bytes());
+    for rejected in rejected.iter().rev() {
+        review::take_back(&lab.runner(), rejected).unwrap();
+    }
+    assert_eq!(contents(), was);
+    assert_eq!(content("src/moved"), None);
+    assert_eq!(lab.status(&repo), before);
+}
+
+#[test]
+fn nothing_unseen_is_thrown_away() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let review = lab.review(&repo, &Against::LastCommit);
+    // The agent goes on while the user reads.
+    write(&repo.join("changed"), "more work\n");
+    assert!(lab.reject(&review, "changed").is_err());
+    assert_eq!(fs::read(repo.join("changed")).unwrap(), b"more work\n");
+    // It comes back to a file whose changes were rejected.
+    let review = lab.review(&repo, &Against::LastCommit);
+    let rejected = lab.reject(&review, "changed").unwrap();
+    write(&repo.join("changed"), "another try\n");
+    assert!(review::take_back(&lab.runner(), &rejected).is_err());
+    assert_eq!(fs::read(repo.join("changed")).unwrap(), b"another try\n");
+    // A folder has taken the place of the file.
+    write(&repo.join("gone/work"), "x");
+    let review = lab.review(&repo, &Against::LastCommit);
+    assert!(lab.reject(&review, "gone").is_err());
+    assert!(repo.join("gone/work").exists());
+
+    let seen: Vec<File> = review.files.clone();
+    write(&repo.join("new/one"), "not seen\n");
+    assert!(review::stage(&lab.runner(), &repo, &seen).unwrap() >= 1);
+    let status = lab.status(&repo);
+    assert!(status.contains("?? new/one"), "{status}");
+    assert!(status.contains("M  changed"), "{status}");
+}
+
+#[test]
+fn one_hunk_can_be_rejected() {
+    let lab = Lab::new();
+    let repo = lab.repo("r");
+    let text = repo.join("text");
+    write(&text, TWENTY);
+    lab.commit(&repo);
+    let changed = TWENTY.replacen("2\n", "two\nand a half\n", 1).replace("\n19\n20\n", "\n19");
+    write(&text, &changed);
+    let review = lab.review(&repo, &Against::LastCommit);
+    let patch = lab.patch(&review, "text");
+    assert_eq!(patch.lines.iter().filter(|l| l.kind == LineKind::Hunk).count(), 2);
+    let reject = |review: &Review, patch: &Patch, at: usize| {
+        let hunk = patch.hunk(at).unwrap();
+        review::reject_hunk(&lab.runner(), review, file(review, "text"), hunk).unwrap()
+    };
+    let last = patch.lines.len() - 1;
+    let rejected = reject(&review, &patch, last);
+    let first_only = TWENTY.replacen("2\n", "two\nand a half\n", 1);
+    assert_eq!(fs::read_to_string(&text).unwrap(), first_only);
+    review::take_back(&lab.runner(), &rejected).unwrap();
+    assert_eq!(fs::read_to_string(&text).unwrap(), changed);
+
+    // What was staged follows.
+    lab.git(&repo, &["add", "text"]);
+    let review = lab.review(&repo, &Against::LastCommit);
+    reject(&review, &lab.patch(&review, "text"), 2);
+    assert_eq!(fs::read_to_string(&text).unwrap(), TWENTY.replace("\n19\n20\n", "\n19"));
+    assert_eq!(lab.status(&repo), "M  text\n");
+}
+
+#[test]
+fn hunks_keep_the_line_ends_of_the_file() {
+    let lab = Lab::new();
+    let repo = lab.repo("r");
+    let text = repo.join("text");
+    write(&repo.join(".gitattributes"), "text text eol=crlf\n");
+    let windows = TWENTY.replace('\n', "\r\n");
+    write(&text, &windows);
+    lab.commit(&repo);
+    write(&text, &windows.replace("7\r\n8\r\n", "seven\r\n"));
+    let review = lab.review(&repo, &Against::LastCommit);
+    let patch = lab.patch(&review, "text");
+    let hunk = patch.hunk(1).unwrap();
+    review::reject_hunk(&lab.runner(), &review, file(&review, "text"), hunk).unwrap();
+    assert_eq!(fs::read_to_string(&text).unwrap(), windows);
+}
+
+#[test]
+fn a_conflict_is_left_to_the_user() {
+    let lab = Lab::new();
+    let repo = lab.repo("r");
+    write(&repo.join("f"), "base\n");
+    lab.commit(&repo);
+    lab.git(&repo, &["checkout", "-qb", "other"]);
+    write(&repo.join("f"), "theirs\n");
+    lab.commit(&repo);
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    write(&repo.join("f"), "ours\n");
+    lab.commit(&repo);
+    assert!(!lab.try_git(&repo, &["merge", "other"]).status.success());
+    let review = lab.review(&repo, &Against::LastCommit);
+    assert_eq!(review.files.len(), 1);
+    assert_eq!(review.files[0].kind, Kind::Conflict);
+    assert!(shown(&lab.patch(&review, "f")).contains("+theirs"));
+    assert!(lab.reject(&review, "f").is_err());
+}
+
+#[test]
+fn a_mark_holds_until_the_file_changes() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let print = |name: &str| file(&lab.review(&repo, &Against::LastCommit), name).print;
+    let (changed, new) = (print("changed"), print("new/one"));
+    lab.git(&repo, &["add", "-A"]);
+    assert_eq!((print("changed"), print("new/one")), (changed, new));
+    write(&repo.join("changed"), "again\n");
+    assert_ne!(print("changed"), changed);
+}
+
+/// A repository can name programs for git to run in many of these places.
+#[cfg(unix)]
+#[test]
+fn a_review_runs_nothing_that_the_repository_chooses() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let ran = lab.root.join("ran");
+    let program = format!("touch {}; cat", ran.display());
+    write(&repo.join(".gitattributes"), "* filter=evil diff=evil\n");
+    for name in [
+        "filter.evil.clean",
+        "filter.evil.smudge",
+        "filter.evil.process",
+        "diff.evil.command",
+        "diff.evil.textconv",
+        "diff.external",
+        "core.pager",
+        "core.fsmonitor",
+        "gpg.program",
+    ] {
+        lab.git(&repo, &["config", name, &program]);
+    }
+    lab.git(&repo, &["config", "log.showSignature", "true"]);
+    let hooks = repo.join(".git/hooks");
+    for hook in ["post-checkout", "post-index-change", "pre-commit"] {
+        write(&hooks.join(hook), &format!("#!/bin/sh\ntouch {}\n", ran.display()));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(hooks.join(hook), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = fs::remove_file(&ran);
+
+    let review = lab.review(&repo, &Against::LastCommit);
+    let patch = lab.patch(&review, "changed");
+    let one = file(&review, "changed");
+    let rejected =
+        review::reject_hunk(&lab.runner(), &review, one, patch.hunk(1).unwrap()).unwrap();
+    review::take_back(&lab.runner(), &rejected).unwrap();
+    lab.reject(&review, "gone").unwrap();
+    review::stage(&lab.runner(), &repo, &review.files).unwrap();
+    review::commits(&lab.runner(), &repo).unwrap();
+    review::worktrees(&lab.runner(), &repo).unwrap();
+    assert!(!ran.exists());
+}
+
+#[test]
+fn worktrees_are_listed_with_their_changes() {
+    let lab = Lab::new();
+    let repo = lab.repo("r");
+    write(&repo.join("f"), "x");
+    lab.commit(&repo);
+    lab.git(&repo, &["worktree", "add", "-q", "-b", "agent", "../a tree"]);
+    write(&lab.root.join("a tree/done"), "x");
+    lab.commit(&lab.root.join("a tree"));
+    write(&lab.root.join("a tree/new"), "x");
+    let trees = review::worktrees(&lab.runner(), &repo).unwrap();
+    let found: Vec<_> = trees.iter().map(|t| (t.branch.as_str(), t.commits, t.changes)).collect();
+    assert_eq!(found, [("main", None, Some(0)), ("agent", Some(1), Some(1))]);
+    assert_eq!(trees[1].path.canonicalize().unwrap(), {
+        lab.root.join("a tree").canonicalize().unwrap()
+    });
+}
+
+#[test]
+fn the_reviewer_follows_the_work() {
+    let lab = Lab::new();
+    let repo = worked_on(&lab);
+    let (tx, news) = mpsc::channel();
+    let wake = move || _ = tx.send(());
+    let reviewer = Reviewer::start_with(lab.runner(), &repo, wake).unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "still waiting for {what}");
+            let _ = news.recv_timeout(Duration::from_millis(100));
+        }
+    };
+    let listed = |name: &str| match reviewer.review() {
+        Some(Ok(review)) => review.files.iter().any(|f| f.path == Path::new(name)),
+        _ => false,
+    };
+    until("the list", &|| listed("changed"));
+    reviewer.show(Some(Path::new("changed")));
+    let says = |text: &str| reviewer.patch().is_some_and(|p| shown(&p).contains(text));
+    until("the lines", &|| says("+three"));
+    write(&repo.join("changed"), "something else\n");
+    write(&repo.join("later"), "x\n");
+    until("the new lines", &|| says("+something else"));
+    until("the new file", &|| listed("later"));
+}

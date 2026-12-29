@@ -151,6 +151,9 @@ fn command(
         let meant = |f: &Path| if cwd == options.cwd { f.to_owned() } else { options.cwd.join(f) };
         if let Some(older) = &options.compare_with {
             cmd.env("NFAR_COMPARE", meant(older));
+            if let StartAt::Position(line, _) = options.start {
+                cmd.env("NFAR_COMPARE_LINE", line.max(1).to_string());
+            }
             cmd.args(["-c", "lua dofile(vim.env.NFAR_RUNTIME .. '/compare.lua')"]);
         }
         cmd.arg("--").arg(meant(file));

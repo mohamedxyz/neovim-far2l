@@ -66,7 +66,7 @@ mod raw {
     }
 }
 
-fn write_path(path: &Path) -> Value {
+pub fn write_path(path: &Path) -> Value {
     let name: &OsStr = path.as_os_str();
     let stored = match name.to_str() {
         Some(text) => StoredPath::Text(text.to_owned()),
@@ -75,7 +75,7 @@ fn write_path(path: &Path) -> Value {
     json!(stored)
 }
 
-fn read_path(value: &Value) -> Option<PathBuf> {
+pub fn read_path(value: &Value) -> Option<PathBuf> {
     let stored = StoredPath::deserialize(value).ok()?;
     raw::decode(stored).map(|name: OsString| name.into())
 }

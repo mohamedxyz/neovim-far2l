@@ -149,6 +149,7 @@ The README describes them all. The first two had goals:
 - Done: install script, files for Homebrew, Scoop and the AUR, speed checks in CI
 - To do: use on real desktops: trash, default apps, Windows Terminal, OneDrive
 - To do: put it into the package managers, once there is a release
+- Done: a review screen for what coding agents changed (`Alt+G`)
 - From 1.0 on, settings and command names keep working, or are announced when they go
 
 Not planned: a plugin system of our own, AI chat, our own editor. The window mode with
