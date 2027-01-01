@@ -3,6 +3,8 @@
 Two blue panels, a row of F-keys, real Neovim behind `F4`, and a screen for checking
 what your coding agent did.
 
+![The review screen: changed files on the left, added and removed lines on the right](docs/images/review.png)
+
 nfar is a file manager for Linux, Windows and macOS in the style of
 [far2l](https://github.com/elfmz/far2l), written in Rust. The editor and viewer
 are your own unmodified `nvim`, drawn inside the app.
@@ -143,6 +145,10 @@ that starts with a space stays out of the history.
 beside it. On a branch with commits of its own that is everything since the branch
 started, committed or not; otherwise it is what differs from the last commit. The
 screen keeps up while the agent works.
+
+A note on a line, ready to hand back to the agent with `F5`:
+
+![A note under a changed line that says: This hides every error and can charge twice](docs/images/note.png)
 
 | In the review | |
 |---|---|
